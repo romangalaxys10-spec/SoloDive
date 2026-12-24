@@ -14,8 +14,10 @@ Snapshot: see SNAPSHOT.txt. Local build/logic/render results will be appended be
 - SafetyTests 43 pass / 0 fail.
 - AgentContractTests initially 99/1: a stale source assertion expected the old inline placeholder literal. Updated the test to verify the shared predicate is actually called and rejects wrong role/placeholder. Rerun 100/0.
 - ManualSubmitTests 72/0.
-- HTTPSAdapterTests initially 223/0. Fixture-only key literals normalized for the repository; final rerun in progress.
+- HTTPSAdapterTests 223/0. Fixture-only key literals normalized for the repository; final rerun again 223/0.
 - VisTests 305/0; MorphTests 153/0. Repeated after making the QA resource path explicit: both again passed.
-- RoutingTests compile was interrupted by a concurrent packaging edit to a test-only resource helper. Final rerun in progress.
+- RoutingTests compile was interrupted by a concurrent packaging edit to a test-only resource helper. Final rerun 133/0.
 - No actual live AX dispatch, OS permissions, model calls, provider spend, startup changes or background-window behavior tested by this repository build.
 - Captured source is an intermediate development snapshot. Integrate the final reviewed ZCode changes and rerun all QA before promotion.
+
+**Combined observed evidence: 1,073 passing assertions over eight suites**, using separately compiled suites and targeted reruns, with no unresolved assertion failure. This was not one clean all-suite run of the final commit, therefore no automatic publication/test marker was written. The last packaging adaptation affects only AGENT_TEST resource lookup. The exact-commit all-suite gate still applies before public release.
