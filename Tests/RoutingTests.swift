@@ -35,7 +35,7 @@ struct RoutingTmp {
 func makeZaiProfile() -> ProviderProfile {
     ProviderProfile(
         id: "zai", name: "Z.ai fake", enabled: true,
-        endpoint: "https://api.z.ai/v1", models: ["glm-5.3-flash", "glm-5.3-flashx-legal"],
+        endpoint: "https://api.z.ai/v1", models: ["glm-5.3-flash", "fixture-alternate-model"],
         defaultModel: "glm-5.3-flash", paidOptIn: false, externalOptIn: false,
         keyService: "provider.zai", needsKey: false,
         lastError: nil, lastFallbackReason: nil, activeRoute: nil
@@ -62,7 +62,7 @@ func makeRogueProfile(id: String) -> ProviderProfile {
     )
 }
 
-/// Plan-host pair store: zai main flash, fallbacks flashx + agnes. Keys + approvals set.
+/// Plan-host pair store: zai main flash, fallbacks alternate + agnes. Keys + approvals set.
 func makePairStore(_ tmp: RoutingTmp) -> ProviderStore {
     let store = ProviderStore(url: tmp.url("providers.v1.json"), secrets: MockSecretStore(), home: URL(fileURLWithPath: tmp.root))
     store.upsert(makeZaiProfile())
@@ -71,12 +71,12 @@ func makePairStore(_ tmp: RoutingTmp) -> ProviderStore {
     _ = store.setKey("fake-agnes-key-DO-NOT-LOG", for: "agnes")
     store.setFallbacks([
         RoutePair(providerID: "zai", model: "glm-5.3-flash"),
-        RoutePair(providerID: "zai", model: "glm-5.3-flashx-legal"),
+        RoutePair(providerID: "zai", model: "fixture-alternate-model"),
         RoutePair(providerID: "agnes", model: "agnes-3.0-flash"),
     ])
     store.setMain(providerID: "zai", model: "glm-5.3-flash")
     store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
-    store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flashx-legal", costPerCall: 0.001)
+    store.approve(endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model", costPerCall: 0.001)
     store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0.001)
     return store
 }
@@ -305,7 +305,7 @@ func runOfflineRuntimeTests(_ t: RoutingRecorder) {
     let bud = OfflineBudget(maxSteps: 2, tokenCap: 111, costCap: 0.5, timeCapMs: 1234)
     let otB = OfflineTransport()
     otB.script("glm-5.3-flash", MockResponse(code: 429, body: "rate", retryAfter: nil))
-    otB.script("glm-5.3-flashx-legal", MockResponse(code: 429, body: "rate", retryAfter: nil))
+    otB.script("fixture-alternate-model", MockResponse(code: 429, body: "rate", retryAfter: nil))
     otB.script("agnes-3.0-flash", MockResponse(code: 429, body: "rate", retryAfter: nil))
     let rtB = SoloDiveRuntime.offline(store: store, transport: otB, budget: bud)
     t.check("off-budget-stored", rtB.budget == bud)
@@ -339,12 +339,12 @@ func runRouteMissionTests(_ t: RoutingRecorder) {
     // 429 on main → next pair (no same-model retry).
     let ot429 = OfflineTransport()
     ot429.script("glm-5.3-flash", MockResponse(code: 429, body: "rate", retryAfter: 30))
-    ot429.script("glm-5.3-flashx-legal", MockResponse(code: 200, body: "flashx-ok", retryAfter: nil))
+    ot429.script("fixture-alternate-model", MockResponse(code: 200, body: "alternate-ok", retryAfter: nil))
     let rt429 = SoloDiveRuntime.offline(store: store, transport: ot429)
     let gen429 = rt429.startGeneration()
     if case .ok(_, let m, let text) = rt429.routeOnce(prompt: "p", generation: gen429, stop: false) {
         let flash = ot429.calls.filter { $0.model == "glm-5.3-flash" }.count
-        t.check("route-429-next-pair", m != "glm-5.3-flash" && flash == 1 && text == "flashx-ok", "m=\(m) flash=\(flash) text=\(text)")
+        t.check("route-429-next-pair", m != "glm-5.3-flash" && flash == 1 && text == "alternate-ok", "m=\(m) flash=\(flash) text=\(text)")
     } else {
         t.check("route-429-next-pair", false, "\(ot429.calls)")
     }
@@ -352,7 +352,7 @@ func runRouteMissionTests(_ t: RoutingRecorder) {
     // 503 also goes to next pair.
     let ot503 = OfflineTransport()
     ot503.script("glm-5.3-flash", MockResponse(code: 503, body: "unavail", retryAfter: 5))
-    ot503.script("glm-5.3-flashx-legal", MockResponse(code: 200, body: "flashx-503-fall", retryAfter: nil))
+    ot503.script("fixture-alternate-model", MockResponse(code: 200, body: "alternate-503-fall", retryAfter: nil))
     let rt503 = SoloDiveRuntime.offline(store: store, transport: ot503)
     let gen503 = rt503.startGeneration()
     if case .ok(_, let m, _) = rt503.routeOnce(prompt: "p", generation: gen503, stop: false) {
@@ -621,7 +621,9 @@ func runPrivacyTests(_ t: RoutingRecorder) {
     // Keychain mock holds the key; store JSON must not.
     if let mock = store.secrets as? MockSecretStore {
         t.check("mock-has-key", mock.dict.values.contains("fake-zai-key-DO-NOT-LOG"))
-        t.check("mock-account-shape", mock.dict.keys.allSatisfy { $0.hasPrefix("provider.") })
+        t.check("mock-account-shape", mock.dict.keys.allSatisfy {
+            $0.hasPrefix("provider.") || $0.hasPrefix("provider-binding.")
+        } && mock.dict[ProviderStore.endpointBindingAccount("zai")] == store.profile("zai")?.endpoint)
     } else {
         t.check("mock-has-key", false, "not mock secrets")
     }
@@ -667,7 +669,7 @@ func runStatusTests(_ t: RoutingRecorder) {
 
     // Settings window: nil runtime → unwired.
     let uiNil = ProviderSettingsWindowController(store: store, agentSnap: snap)
-    t.check("ui-unwired", uiNil.integrationField.stringValue.contains("routing unavailable (runtime not wired)"), uiNil.integrationField.stringValue)
+    t.check("ui-configured-awaits-per-run-consent", uiNil.integrationField.stringValue.contains("Configured text providers ask before sending"), uiNil.integrationField.stringValue)
     t.check("ui-unwired-not-live", !uiNil.integrationField.stringValue.contains("live transport not authorized"))
     t.check("ui-agent-blocked", uiNil.agentField.stringValue.contains("blocked=true"))
 

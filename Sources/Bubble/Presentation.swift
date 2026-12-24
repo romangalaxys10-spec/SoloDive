@@ -1046,6 +1046,7 @@ final class CompactPillView: NSView {
 final class QuietActionButton: NSButton {
     enum Role { case secondary, stop }
     let role: Role
+    private let originalTitle: String
     var isHovered = false
     var isPressed = false
     /// Narrow fallback: labeled accessible icon (AX label kept, text dropped).
@@ -1053,6 +1054,7 @@ final class QuietActionButton: NSButton {
 
     init(title: String, symbol: String?, role: Role = .secondary) {
         self.role = role
+        self.originalTitle = title
         super.init(frame: .zero)
         self.title = title
         isBordered = false
@@ -1090,14 +1092,13 @@ final class QuietActionButton: NSButton {
         }
         contentTintColor = tint
         let f = font ?? NSFont.systemFont(ofSize: 12, weight: .medium)
-        if iconOnly {
-            attributedTitle = NSAttributedString(string: "", attributes: [.font: f])
-        } else {
-            attributedTitle = NSAttributedString(
-                string: title,
-                attributes: [.foregroundColor: tint, .font: f]
-            )
-        }
+        // imagePosition hides text when narrow; keep the canonical title.
+        // Clearing attributedTitle also erased NSButton.title and could make
+        // the icon-only action silently do nothing (including Insert).
+        attributedTitle = NSAttributedString(
+            string: originalTitle,
+            attributes: [.foregroundColor: tint, .font: f]
+        )
         if role == .stop, isPressed {
             // ≤140ms visual acknowledgment. Real cancel is onStop.
             layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.88).cgColor
@@ -1256,6 +1257,19 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
     var onAccept: (() -> Void)?
     var onDismiss: (() -> Void)?
     var onCopy: (() -> Void)?
+    /// Optional verified context action. No alternate behavior for Copy.
+    var onInsertDiscord: (() -> Void)?
+    private var discordInsertStatus: String?
+    func setDiscordInsertStatus(_ message: String) {
+        discordInsertStatus = message
+        titleLabel.stringValue = message
+        titleLabel.toolTip = message
+        setAccessibilityLabel(message)
+        if SurfaceAnnouncer.isEnabled && window != nil {
+            NSAccessibility.post(element: self, notification: .announcementRequested,
+                userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
+    }
     var onFresh: (() -> Void)?
     var onFollowUp: ((String) -> Void)?
     var onEscape: (() -> Void)?
@@ -1495,7 +1509,7 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
     private func syncActionRows() {
         // Option A: keep the full input row. Icon-only secondaries first.
         // Overflow is the last resort below ~300pt, not the 380 default.
-        let allowOverflow = bounds.width > 0 && bounds.width < 300
+        let allowOverflow = bounds.width > 0 && bounds.width < 300 && onInsertDiscord == nil
         if !allowOverflow {
             if !overflowRow.arrangedSubviews.isEmpty {
                 for v in overflowRow.arrangedSubviews {
@@ -1513,7 +1527,7 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
             if total <= bounds.width - 32 { return }
             let movable = buttonRow.arrangedSubviews.filter { view in
                 guard let b = view as? NSButton else { return false }
-                return b.title == "Fresh" || b.title == "Copy"
+                return b.title == "Fresh" || b.title == "Copy" || b.title == "Insert into Discord"
             }
             for v in movable {
                 buttonRow.removeArrangedSubview(v)
@@ -1614,9 +1628,10 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func cardAction(_ sender: NSButton) {
-        let t = sender.title
+        let t = sender.identifier?.rawValue ?? sender.title
         if t.contains("Accept") { onAccept?() }
         else if t.contains("Dismiss") { onDismiss?() }
+        else if t == "Insert into Discord" { onInsertDiscord?() }
         else if t.contains("Copy") { onCopy?() }
         else if t.contains("Fresh") { onFresh?() }
         else if t == "Expand" || t.contains("Expand") { onExpand?() }
@@ -1712,11 +1727,16 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
         // P1-6: layout() owns frames. apply() must not reset scroll y (it overlapped followUp).
         needsLayout = true
         let narrow = bounds.width < 480
-        buttonRow.spacing = narrow ? 6 : 10  // Option A 10pt rhythm
+        buttonRow.spacing = bounds.width < 300 && onInsertDiscord != nil ? 4 : (narrow ? 6 : 10)
+        // Option A 10pt rhythm
         overflowRow.spacing = narrow ? 6 : 10
         rebuildActionRow(narrow: narrow, c: c)
         needsLayout = true
-        setAccessibilityLabel("SoloDive answer: \(vm.title). \(c.stateLabel)")
+        if let message = discordInsertStatus {
+            titleLabel.stringValue = message
+            titleLabel.toolTip = message
+        }
+        setAccessibilityLabel("SoloDive answer: \(vm.title). \(discordInsertStatus ?? c.stateLabel)")
         needsDisplay = true
         applyKeyViewChain()
         SurfaceAnnouncer.announceIfChanged(vm: vm, in: self)
@@ -1732,6 +1752,9 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
         overflowRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
         overflowRow.isHidden = true
         var titles = vm.buttons
+        if onInsertDiscord != nil, titles.contains("Copy"), vm.stage == .answering {
+            titles.insert("Insert into Discord", at: titles.firstIndex(of: "Copy")!)
+        }
         let reader = SurfaceCardSize.isReader(vm.summary, expanded: vm.readerExpanded)
         let measureW = bounds.width > 0 ? bounds.width : SurfaceCardSize.summaryW
         let overflows3 = SurfaceCardSize.exceedsThreeLines(vm.summary, width: measureW)
@@ -1771,6 +1794,10 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
             btn.target = self
             btn.action = #selector(cardAction(_:))
             btn.setAccessibilityLabel(s.full)
+            btn.identifier = NSUserInterfaceItemIdentifier(s.full)
+            if s.full == "Insert into Discord" {
+                btn.toolTip = "Prefill the original Discord composer. Review and send yourself."
+            }
             addHeight(btn, minW: 32)
             buttonRow.addArrangedSubview(btn)
         }
@@ -1808,6 +1835,7 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
     static func symbol(for title: String) -> String? {
         switch title {
         case "Copy": return "doc.on.doc"
+        case "Insert into Discord": return "square.and.pencil"
         case "Run Again (Fresh)", "Fresh": return "arrow.clockwise"
         case "Follow Up": return "text.bubble"
         case "Dismiss": return "xmark"
@@ -1844,6 +1872,7 @@ final class CompletionCardView: NSView, NSTextFieldDelegate {
             pick { $0.title == "Stop" },
             pick { $0.title.contains("Accept") },
             pick { $0.title.contains("Copy") },
+            pick { $0.title == "Insert into Discord" },
             pick { $0.title.contains("Fresh") },
             pick { $0.title.contains("Dismiss") },
             pick { $0.title.contains("Expand") || $0.title.contains("Collapse") },

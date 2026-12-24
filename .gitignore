@@ -12,6 +12,17 @@ dist/
 .env*
 *.local
 .agent-s-bubble.json
+.solodive-ui-preferences.json
+.solodive-ui-preferences-*.tmp
 task_history.json
 credentials.json
 *.xcuserstate
+
+# Local coordination and migration scratch, not release source.
+/docs/DOT-*
+/scripts/apply-followup-wiring.py
+
+# Private working renders and patch rejects; review sanitized public screenshots separately.
+/docs/images/providers-pane/
+*.orig
+*.rej

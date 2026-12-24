@@ -972,36 +972,36 @@ func runPreReserveTests(_ t: HTTPSRecorder) {
 // MARK: - Token estimate (UTF-8 bytes) + usage reconcile (LANE-TOK)
 
 func runTokenEstimateUnitTests(_ t: HTTPSRecorder) {
-    // Formula: ceil(utf8Bytes/3) + ceil(maxOutputTokens/3) + 32, min 1.
+    // Formula: utf8Bytes + maxOutputTokens + envelope, min 1.
 
-    // Envelope is always included. Empty prompt, maxOutputTokens=3 → 0 + 1 + 32 = 33.
+    // Envelope is always included. Empty prompt, maxOutputTokens=3 → 0 + 3 + 32 = 35.
     let empty = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: "", maxOutputTokens: 3)
-    t.check("est-empty-envelope", empty == 33, "est=\(empty)")
+    t.check("est-empty-envelope", empty == 35, "est=\(empty)")
 
-    // ASCII 1 byte → 1 in-token. "p" + 1024 out → 1 + 342 + 32 = 375.
+    // ASCII 1 byte → 1 in-token. "p" + 1024 out → 1 + 1024 + 32 = 1057.
     let p = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: "p", maxOutputTokens: 1024)
-    t.check("est-ascii-p-1024", p == 375, "est=\(p)")
+    t.check("est-ascii-p-1024", p == 1057, "est=\(p)")
 
-    // ASCII 4 bytes → 2 in-tokens (char/4 would have said 1).
+    // ASCII 4 bytes → 4-token hold (char/4 would have said 1).
     let four = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: "abcd", maxOutputTokens: 0)
-    t.check("est-ascii-4b-two-tokens", four == 2 + 32, "est=\(four)")
+    t.check("est-ascii-4b-four-token-hold", four == 4 + 32, "est=\(four)")
 
-    // 1 emoji = 4 UTF-8 bytes → 2 in-tokens (NOT 1 Character).
+    // 1 emoji = 4 UTF-8 bytes → 4-token hold (NOT 1 Character).
     let emoji1 = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: "👍", maxOutputTokens: 0)
-    t.check("est-emoji-4b-two-tokens", emoji1 == 2 + 32, "est=\(emoji1) utf8=\("👍".utf8.count)")
+    t.check("est-emoji-4b-four-token-hold", emoji1 == 4 + 32, "est=\(emoji1) utf8=\("👍".utf8.count)")
 
-    // 1 CJK char = 3 UTF-8 bytes → 1 in-token. 300 CJK = 900 bytes → 300 in-tokens.
+    // 1 CJK char = 3 UTF-8 bytes → 3-token hold. 300 CJK = 900 bytes → 900-token hold.
     // Old prompt.count/4 would have said 75. This is the bug being fixed.
     let cjk300 = String(repeating: "漢", count: 300)
     let cjkEst = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: cjk300, maxOutputTokens: 3)
-    t.check("est-cjk-300-is-bytes", cjkEst == 300 + 1 + 32, "est=\(cjkEst) utf8=\(cjk300.utf8.count) chars=\(cjk300.count)")
+    t.check("est-cjk-300-is-bytes", cjkEst == 900 + 3 + 32, "est=\(cjkEst) utf8=\(cjk300.utf8.count) chars=\(cjk300.count)")
     t.check("est-cjk-not-count-over-4", cjkEst > 300, "est=\(cjkEst)")
 
-    // Combining marks: "e" + U+0301 = 1 Character, 2 Scalars, 3 UTF-8 bytes → 1 in-token.
+    // Combining marks: "e" + U+0301 = 1 Character, 2 Scalars, 3 UTF-8 bytes → 3-token hold.
     let comb = "e\u{0301}"
     t.check("est-combining-utf8-3", comb.utf8.count == 3 && comb.count == 1, "utf8=\(comb.utf8.count) chars=\(comb.count)")
     let combEst = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: comb, maxOutputTokens: 0)
-    t.check("est-combining-one-token", combEst == 1 + 32, "est=\(combEst)")
+    t.check("est-combining-three-token-hold", combEst == 3 + 32, "est=\(combEst)")
 
     // Lone-surrogate-ish via VALID Swift. Source never contains an unpaired
     // surrogate (that is not a valid Unicode.Scalar / String literal).
@@ -1009,7 +1009,7 @@ func runTokenEstimateUnitTests(_ t: HTTPSRecorder) {
     let repl = "\u{FFFD}"
     t.check("est-replacement-utf8-3", repl.utf8.count == 3 && repl.unicodeScalars.count == 1, "utf8=\(repl.utf8.count) scalars=\(repl.unicodeScalars.count)")
     let replEst = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: repl, maxOutputTokens: 0)
-    t.check("est-replacement-one-token", replEst == 1 + 32, "est=\(replEst)")
+    t.check("est-replacement-three-token-hold", replEst == 3 + 32, "est=\(replEst)")
 
     // (b) Invalid UTF-8 bytes for a lone surrogate (ED A0 80) decoded with the
     // stdlib: OBSERVED on this toolchain as three U+FFFD scalars (9 bytes).
@@ -1018,7 +1018,7 @@ func runTokenEstimateUnitTests(_ t: HTTPSRecorder) {
     let loneIsh = String(decoding: [UInt8](arrayLiteral: 0xED, 0xA0, 0x80), as: UTF8.self)
     t.check("est-loneish-valid-swift", loneIsh.utf8.count == 9 && loneIsh.unicodeScalars.count == 3, "utf8=\(loneIsh.utf8.count) scalars=\(loneIsh.unicodeScalars.count)")
     let loneEst = HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: loneIsh, maxOutputTokens: 0)
-    t.check("est-loneish-three-tokens", loneEst == 3 + 32, "est=\(loneEst)")
+    t.check("est-loneish-nine-token-hold", loneEst == 9 + 32, "est=\(loneEst)")
 
     // Monotonic in bytes: more UTF-8 bytes never decrease the estimate.
     let samples = ["", "a", "ab", "abc", "abcd", "👍", "👍👍", "漢", "漢漢", "e\u{0301}", loneIsh]
@@ -1092,7 +1092,7 @@ func expectZeroWireOverCap(_ t: HTTPSRecorder, name: String, prompt: String, max
 }
 
 func runUnicodeZeroWireTests(_ t: HTTPSRecorder) {
-    // 300 CJK chars = 900 UTF-8 bytes → conservative ≈ 300 + 1 + 32 = 333.
+    // 300 CJK chars = 900 UTF-8 bytes → conservative ≈ 300 + 3 + 32 = 353.
     // Old count/4 ≈ 75 + 3 = 78, which would have SENT. Cap 150 proves byte-based.
     expectZeroWireOverCap(t, name: "cjk300", prompt: String(repeating: "漢", count: 300), maxOutputTokens: 3, tokenCap: 150)
 
@@ -1277,7 +1277,7 @@ func httpsMain() -> Int32 {
     print("WORKER=LANE-TOK")
     print("ENABLED_DEFAULT_FALSE=\(HTTPSRoundTripTransport().enabled == false)")
     print(
-        "UTF8_BYTE_ESTIMATE=\(HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: String(repeating: "漢", count: 300), maxOutputTokens: 3) == 333)"
+        "UTF8_BYTE_ESTIMATE=\(HTTPSRoundTripTransport.worstCaseTokenEstimate(prompt: String(repeating: "漢", count: 300), maxOutputTokens: 3) == 935)"
     )
     let liveRT = SoloDiveRuntime.live(store: makeHTTPSStore())
     let liveIsStub = liveRT.route.transport is LiveTransportStub

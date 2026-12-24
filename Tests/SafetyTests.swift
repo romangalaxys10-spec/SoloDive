@@ -190,13 +190,13 @@ do {
     try? FileManager.default.removeItem(at: sent)  // even sentinel deletion is re-written from sawSafetyStop
     // sawSafetyStop is in-memory on this delegate; a fresh delegate with no files is a fresh start.
     check("durable-same-delegate-still-latched", d.safetyStopLatched(at: ctrl, sentinel: sent) == true)
-    // Fresh delegate after full wipe is a fresh start (Roman deleting the sentinel lifts the hold).
+    // Fresh delegate after full wipe is a fresh start (user deleting the sentinel lifts the hold).
     let d2 = AppDelegate()
     let ctrl2 = caseURL("durable-control.json")
     let sent2 = caseURL("durable-sentinel.json")
     try? FileManager.default.removeItem(at: ctrl2)
     try? FileManager.default.removeItem(at: sent2)
-    check("roman-wipe-fresh-not-latched", d2.safetyStopLatched(at: ctrl2, sentinel: sent2) == false)
+    check("user-wipe-fresh-not-latched", d2.safetyStopLatched(at: ctrl2, sentinel: sent2) == false)
 }
 
 // 7. writeControlFile on a fresh delegate with stop:true and a safety reason latches

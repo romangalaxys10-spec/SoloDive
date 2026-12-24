@@ -1,0 +1,77 @@
+import Foundation
+import AppKit
+
+@main @MainActor struct HistoryMemoryLayoutTests {
+    static func main() {
+        var pass=0,fail:[String]=[]
+        func c(_ name:String,_ ok:Bool){if ok{pass+=1;print("PASS \(name)")}else{fail.append(name);print("FAIL \(name)")}}
+        let long=String(repeating:"Synthetic reviewed note — exact local data. Русский / ქართული. ",count:80)
+        func fits(_ inner:NSRect,_ outer:NSRect)->Bool{
+            inner.minX>=outer.minX-0.6 && inner.minY>=outer.minY-0.6 &&
+            inner.maxX<=outer.maxX+0.6 && inner.maxY<=outer.maxY+0.6 &&
+            inner.width>0 && inner.height>0
+        }
+        // Actual production factory, no NSWindow or history/learning stores.
+        for mode in [HistoryMemoryWindowController.Mode.history,.memory] {
+            let name=mode == .history ? "history":"memory"
+            let controls=HistoryMemoryControls.empty()
+            let root=HistoryMemoryWindowController.makeContent(mode:mode,controls:controls,retentionDays:30,actionTarget:nil)
+            controls.project.stringValue="synthetic-project-"+String(repeating:"X",count:60)
+            controls.session.stringValue="synthetic-session"
+            controls.titleField.stringValue=String(repeating:"Long candidate title ",count:12)
+            controls.items.addItems(withTitles:[String(repeating:"Long exact selected row • status • ",count:20),"Second row"])
+            controls.notes.string=long
+            controls.message.stringValue=long
+            let buttons=root.document.subviews.compactMap{$0 as? NSButton}.filter{$0 !== controls.optIn && !($0 is NSPopUpButton)}
+            let expected=mode == .history
+                ? ["Open scope","Use scope for new history","Refresh","Save reviewed note","Copy note","Continue…","Redo…","Suggest learning…","Delete record…","Clear scope…","Export…"]
+                : ["Open scope","Enable local memory","Refresh","Edit as candidate","Evaluate & review…","Preview recall…","Reject candidate","Undo…","Delete lesson…","Clear scope…","Export…"]
+            c("\(name) all actual actions retained",Set(buttons.map(\.title))==Set(expected))
+            c("\(name) every action wired to selector",buttons.allSatisfy{$0.action != nil})
+            c("\(name) native destructive affordance",buttons.filter{$0.title.hasPrefix("Delete") || $0.title.hasPrefix("Clear") || $0.title.hasPrefix("Reject")}.allSatisfy(\.hasDestructiveAction))
+            c("\(name) every action AX labeled",buttons.allSatisfy{$0.accessibilityLabel()==$0.title})
+            c("\(name) project/session accessible",controls.project.accessibilityLabel()=="Project identifier" && controls.session.accessibilityLabel()=="Session identifier")
+            c("\(name) search/filter accessible",controls.query.accessibilityLabel()=="Search" && controls.filter.accessibilityLabel()=="Status filter")
+            c("\(name) exact item picker accessible",controls.items.accessibilityLabel()==(mode == .history ? "Matching records":"Matching lessons"))
+            c("\(name) note editor accessible and editable",controls.notes.accessibilityLabel()==(mode == .history ? "User-reviewed note text":"Candidate lesson text") && controls.notes.isEditable)
+            c("\(name) title edit mode preserved",controls.titleField.isEditable==(mode == .history))
+            c("\(name) outer vertical scroll only",root.scroller.hasVerticalScroller && !root.scroller.hasHorizontalScroller)
+            c("\(name) status independently scrollable",root.statusScroller.hasVerticalScroller && !root.statusScroller.hasHorizontalScroller)
+            var flows:[Int]=[]
+            for size in [NSSize(width:360,height:300),NSSize(width:420,height:350),NSSize(width:520,height:420),NSSize(width:680,height:580),NSSize(width:900,height:760)]{
+                root.frame=NSRect(origin:.zero,size:size);root.reflow();root.layoutSubtreeIfNeeded();root.reflow()
+                let doc=root.document
+                let label="\(name) \(Int(size.width))x\(Int(size.height))"
+                c("\(label) document width tracks clip",abs(doc.frame.width-root.scroller.contentSize.width)<1)
+                c("\(label) all controls inside document",doc.subviews.allSatisfy{fits($0.frame,doc.bounds)})
+                c("\(label) buttons not compressed",buttons.allSatisfy{$0.frame.width+1 >= $0.intrinsicContentSize.width && $0.frame.height+1 >= $0.intrinsicContentSize.height})
+                if mode == .history { c("\(label) opt-in label not compressed",controls.optIn.frame.width+1>=controls.optIn.intrinsicContentSize.width) }
+                c("\(label) scroll root inside window",fits(root.scroller.frame,root.bounds))
+                c("\(label) status footer visible",fits(root.statusHeader.frame,root.bounds) && fits(root.statusScroller.frame,root.bounds))
+                c("\(label) long status scrolls without truncating",controls.message.stringValue==long && controls.message.frame.height>root.statusScroller.frame.height)
+                c("\(label) rows full width without 560 min",abs(controls.items.frame.width-(doc.frame.width-36))<1)
+                c("\(label) long note exact",controls.notes.string==long && controls.notes.frame.height>=185)
+                c("\(label) scrollable document",doc.contentHeight>root.scroller.contentSize.height)
+                flows.append(doc.actionRows)
+            }
+            c("\(name) narrow action flow wraps more than wide",flows.first!>flows.last!)
+            c("\(name) user-selected long title complete",controls.titleField.stringValue==String(repeating:"Long candidate title ",count:12))
+            let before=root.status.frame.height
+            controls.message.stringValue="No automatic actions. Status ready."
+            root.reflow()
+            c("\(name) status shrinks with short text",root.status.frame.height<before && fits(root.statusScroller.frame,root.bounds))
+            let review=historyReviewPreview(long,width:280,height:180,label:"Synthetic exact review")
+            let reviewText=review.documentView as? NSTextView
+            c("\(name) long modal preview exact scrollable",review.hasVerticalScroller && !review.hasHorizontalScroller && reviewText?.string==long && (reviewText?.frame.height ?? 0)>180)
+            c("\(name) modal review read-only but selectable",reviewText?.isEditable==false && reviewText?.isSelectable==true && reviewText?.accessibilityLabel()=="Synthetic exact review")
+        }
+        let src=(try? String(contentsOfFile:"Sources/Bubble/HistoryMemoryWindow.swift",encoding:.utf8)) ?? ""
+        c("actual scope activation stays explicit",src.contains("onSelection(optIn.state == .on ? scope : nil)") && src.contains("guard history.enabled(scope)"))
+        c("actual candidate approval preserved",src.contains("review.promote(id:id,report:report,userConfirmed:true)") && src.contains("if a.runModal() == .alertFirstButtonReturn"))
+        c("actual candidate exact-version gate preserved",src.contains("notes.string == selected.body, review.lessons.contains(selected)"))
+        c("actual delete scope confirmation remains",src.contains("guard confirm(\"Clear this exact scope?\"") && src.contains("guard confirm(\"Delete selected record?\""))
+        c("actual draft remains copy-only",src.contains("history.draft(id: r.id, scope: r.scope, mode: mode)") && src.contains("Copy draft") && src.contains("no task started"))
+        c("no task transport or automation added",!src.contains("AXUIElement") && !src.contains("CGEvent") && !src.contains("URLSession") && !src.contains("Process("))
+        print("PASS=\(pass) FAIL=\(fail.count) \(fail)");exit(fail.isEmpty ? 0:1)
+    }
+}

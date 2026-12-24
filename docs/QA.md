@@ -1,10 +1,12 @@
 # Verification ledger
 
+**Historical preview evidence below.** For the next candidate, the exact-commit all-suite run, signed build hashes and live validation have not yet been pinned. No new release or complete test total is asserted here.
+
 Snapshot: see SNAPSHOT.txt. Local build/logic/render results will be appended below; the earlier working installed version is a separate binary, not proof for a newer checkout.
 
 - Earlier local install: one user-authorized Firefox task successfully confirmed via Agent! AX and one result shown. Backend should not steal focus; that remains a validation gate for the background-first change.
 - Earlier native visual fixture rendered a completion card on the actual notch and closed without dispatching a task, granting permission or changing safety hold.
-- The files in docs/images use synthetic QA inputs, not a private session history.
+- Earlier native render tests used synthetic data. Raw QA images and diagnostic evidence are not approved for release publication.
 - No notarized release, broad device coverage or live provider/swarm certification.
 
 ## Repository snapshot build and offline checks (2026-12-24/25)

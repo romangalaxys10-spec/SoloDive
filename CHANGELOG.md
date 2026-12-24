@@ -2,6 +2,30 @@
 
 The companion tracks changes separately from its external Agent! dependency.
 
+## Unreleased — next development preview
+
+### Added
+- Explicit run identity and native task receipt timeline; prepare a fresh request without replay.
+- Scoped, reviewed native opening of a literal installed app. Teach can show an outline for a reviewed focused field without performing its action.
+- Native AI Providers settings: add, edit, disable and remove profiles; choose among models; order same- and cross-provider fallback; Keychain credential binding per HTTPS endpoint.
+- Separately authorized text-only requests, bounded independent advisory comparison, exact recipient/prompt review, token and cost-estimate caps, conservative fallback and uncertain-outcome handling. No external AI tools or automatic side effects.
+- One-use context: explicit user-selected typed/pasted text or local text file, local preview and literal redaction; fresh consent to the complete outgoing prompt. Project/session-bound verified conversation continuity.
+- Discord draft-only prefill checks and manual Copy fallback; never Send.
+- Local opt-in task history and memory tools: scoped metadata and reviewed notes, explicit correction, review/evaluate/edit/reject/rollback/recall preview, retention and deletion controls. No raw transcript import or cloud default.
+- MCP configuration manager; exact, separately reviewed native stdio or HTTPS connection and approved read-only calls. No arbitrary tool mutations; native executables are not sandboxed.
+- Local workflow recipe create/edit/reorder and review-only new run preview; manual import/export, fresh scope/revision checks and no saved authority.
+
+### Changed
+- Separate native local-app and text-only routes from Agent! state; keep owned unresolved runs interlocked.
+- Do not treat an uncertain backend or remote outcome as completed or canceled. No unrelated queue cancellation, blind replay, guessed global input or permission bypass.
+- Disable general Agent! dispatch when exact safe idle and task control cannot be demonstrated. This is an explicit supported-capability boundary rather than a workaround.
+- Compact provider controls and native management windows use semantic light/dark design, native keyboard/AX labels and responsive layout. Device-specific rendering remains a QA gate.
+
+### Verification and limitations
+- Source and synthetic/offscreen tests are separate from live OS, provider and upstream behavior. Final exact-commit suite and signed artifact verification are pending; no new release or deployment is claimed.
+- Actual Agent! per-task dispatch and cancel, universal app control, automatic workflow execution, live provider/swarm, live MCP coverage and on-device notch/glass remain unverified or blocked.
+- Local memory and self-learning do not autonomously modify code, prompts or permissions. Mem0 / cloud memory is not shipped; see `docs/mem0-evaluation.md`.
+
 ## 0.2.0-preview.1 — 2026-12-24/25
 
 ### Added

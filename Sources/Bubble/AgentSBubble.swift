@@ -3,6 +3,7 @@ import ApplicationServices
 import AVFoundation
 import Carbon
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Speech
 import Vision
@@ -13,8 +14,6 @@ let isFixtureBuild = true
 let isFixtureBuild = false
 #endif
 var agentLaunchCount = 0
-var agentGlobalKeyCount = 0
-var agentScrollCount = 0
 var agentDispatchCount = 0
 var wizardHeld = false
 
@@ -39,8 +38,7 @@ struct BubbleConfig: Codable {
     var preset: String = "zai"
     var baseUrl: String = "https://api.z.ai/api/coding/paas/v4"
     var model: String = "glm-5.3-flash"
-    var fallbackModel: String = "glm-5.3-flashx-legal"
-    var apiKey: String = ""
+    var fallbackModel: String = ""
     var liveVoice: Bool = true
     var continuousLoop: Bool = true
     var autoSubmit: Bool = true
@@ -48,33 +46,60 @@ struct BubbleConfig: Codable {
     var localCommands: Bool = true
     var visualMode: Bool? = false
     var controlTarget: String = "live_mac"
-    var history: [String] = []
+    // Provider fields above are transient connection templates, not stored
+    // credentials or routing configuration. The native provider store owns
+    // provider metadata and endpoint-bound secrets live only in Keychain.
+    enum CodingKeys: String, CodingKey {
+        case liveVoice, continuousLoop, autoSubmit, speakReplies, localCommands
+        case visualMode, controlTarget
+    }
 }
 
-var configURL: URL { agentTestDir().appendingPathComponent(".agent-s-bubble.json") }
+// New prefs never open or rewrite the historical plaintext-key/history file.
+var configURL: URL { agentTestDir().appendingPathComponent(".solodive-ui-preferences.json") }
 
 func loadConfig() -> BubbleConfig {
-    guard let data = try? Data(contentsOf: configURL),
-          let cfg = try? JSONDecoder().decode(BubbleConfig.self, from: data) else {
+    guard let info = try? FileManager.default.attributesOfItem(atPath: configURL.path),
+          info[.type] as? FileAttributeType == .typeRegular,
+          (info[.size] as? NSNumber)?.intValue ?? Int.max <= 16_384,
+          let data = try? Data(contentsOf: configURL),
+          let cfg = try? JSONDecoder().decode(BubbleConfig.self, from: data),
+          ["sandbox", "live_mac"].contains(cfg.controlTarget) else {
         return BubbleConfig()
     }
     return cfg
 }
 
-func saveConfig(_ cfg: BubbleConfig) {
-    guard let data = try? JSONEncoder().encode(cfg) else { return }
-    try? data.write(to: configURL, options: .atomic)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+@discardableResult
+func saveConfig(_ cfg: BubbleConfig) -> Bool {
+    guard ["sandbox", "live_mac"].contains(cfg.controlTarget),
+          let data = try? JSONEncoder().encode(cfg) else { return false }
+    // A private temporary file is written with its final mode before atomic
+    // replacement; no key, prompt or free-form provider template is encoded.
+    let fm = FileManager.default
+    let url = configURL
+    if let info = try? fm.attributesOfItem(atPath: url.path),
+       info[.type] as? FileAttributeType != .typeRegular { return false }
+    let tmp = url.deletingLastPathComponent().appendingPathComponent(
+        ".solodive-ui-preferences-" + UUID().uuidString + ".tmp")
+    defer { try? fm.removeItem(at: tmp) }
+    guard fm.createFile(atPath: tmp.path, contents: nil,
+                        attributes: [.posixPermissions: 0o600]) else { return false }
+    do {
+        try data.write(to: tmp)
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: tmp, options: [.usingNewMetadataOnly])
+        } else { try fm.moveItem(at: tmp, to: url) }
+        return true
+    } catch { return false }
 }
 
 // MARK: - Phase 1 presentation ownership
 
 /// Shared identifiers with Agent! Cursor. Keep in sync with AgentCursor.swift.
 enum AgentLink {
-    /// Installed + legacy Bubble bundle identifiers.
-    static let bubbleBundleIDs = ["local.opensky.agent-bubble", "com.local.agent-s-bubble"]
-    /// Documented local IPC: Cursor → Bubble "show last terminal reply".
-    static let showLastReply = Notification.Name("local.opensky.agent-bubble.showLastReply")
+    /// New namespace and explicit receiver PID: never legacy broadcast.
+    static let showLastReply = CompanionLaunchPolicy.showReplyName
     /// Atomic ledger of consumed terminal result IDs.
     static var resultLedgerURL: URL { agentTestDir().appendingPathComponent(".cache/agent-result-ledger.json") }
     static var eventsLogURL: URL { agentTestDir().appendingPathComponent(".cache/agent-bubble-events.log") }
@@ -165,6 +190,102 @@ final class TerminalResultLedger {
     }
 }
 
+/// Exact in-memory continuation scope. For remote/windowed apps we do not
+/// guess account/thread from a title or same PID. Native local documents can
+/// use the focused AX document URL and exact window; Discord has its stricter
+/// route/account/composer proof. Text-only has no app-derived scope.
+private struct LocalDocumentScope: Equatable {
+    let bundleID: String
+    let pid: pid_t
+    let launchedAt: Date
+    let bundlePath: String
+    let executablePath: String
+    let document: URL
+    let window: AXUIElement
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.bundleID == rhs.bundleID && lhs.pid == rhs.pid
+            && lhs.launchedAt == rhs.launchedAt && lhs.bundlePath == rhs.bundlePath
+            && lhs.executablePath == rhs.executablePath && lhs.document == rhs.document
+            && CFEqual(lhs.window, rhs.window)
+    }
+
+    static func observe(front app: NSRunningApplication) -> Self? {
+        guard AXIsProcessTrusted(), !app.isTerminated, let bundle = app.bundleIdentifier,
+              !DiscordInsert.isDiscordBundle(bundle), bundle != Bundle.main.bundleIdentifier,
+              let launch = app.launchDate, let bp = app.bundleURL?.standardizedFileURL.path,
+              let ep = app.executableURL?.standardizedFileURL.path else { return nil }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        guard AXUIElementSetMessagingTimeout(root, 0.10) == .success else { return nil }
+        func read(_ element: AXUIElement, _ attr: String) -> CFTypeRef? {
+            var ref: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, attr as CFString, &ref) == .success else { return nil }
+            return ref
+        }
+        func focusedWindow() -> AXUIElement? {
+            guard let ref = read(root, kAXFocusedWindowAttribute),
+                  CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+            return unsafeBitCast(ref, to: AXUIElement.self)
+        }
+        guard let win = focusedWindow(),
+              read(win, kAXRoleAttribute) as? String == "AXWindow",
+              read(win, kAXSubroleAttribute) as? String == "AXStandardWindow" else { return nil }
+        var modal: CFTypeRef?
+        let modalErr = AXUIElementCopyAttributeValue(win, "AXModal" as CFString, &modal)
+        guard modalErr == .attributeUnsupported || modalErr == .noValue
+              || (modalErr == .success && modal as? Bool == false) else { return nil }
+        guard let raw = read(win, kAXDocumentAttribute) else { return nil }
+        let maybe: URL?
+        if let u = raw as? URL { maybe = u }
+        else if let str = raw as? String {
+            maybe = str.hasPrefix("/") ? URL(fileURLWithPath: str) : URL(string: str)
+        } else { maybe = nil }
+        // Browser/web-account identity cannot be established by URL alone.
+        // Unknown/remote document explicitly has no continuation scope.
+        guard let document = maybe, document.isFileURL, !document.path.isEmpty,
+              document.host == nil || document.host == "" || document.host == "localhost",
+              let again = focusedWindow(), CFEqual(again, win),
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier == bundle, front.processIdentifier == app.processIdentifier,
+              front.launchDate == launch, front.bundleURL?.standardizedFileURL.path == bp,
+              front.executableURL?.standardizedFileURL.path == ep else { return nil }
+        return Self(bundleID: bundle, pid: app.processIdentifier, launchedAt: launch,
+                    bundlePath: bp, executablePath: ep, document: document.standardizedFileURL,
+                    window: win)
+    }
+}
+
+private enum LiveConversationScope: Equatable {
+    case textOnly
+    case discord(DiscordInsert.Snapshot<AXDiscordDraftTransport.Handle>)
+    case localDocument(LocalDocumentScope)
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs, rhs) {
+        case (.textOnly, .textOnly): return true
+        case (.discord(let a), .discord(let b)): return a.matchesOrigin(b)
+        case (.localDocument(let a), .localDocument(let b)): return a == b
+        default: return false
+        }
+    }
+
+    var bundleID: String? {
+        switch self {
+        case .textOnly: return nil
+        case .discord(let snap): return snap.identity.bundleID
+        case .localDocument(let target): return target.bundleID
+        }
+    }
+}
+
+private struct ActiveConversationOrigin {
+    let runID: String
+    let projectPin: String
+    let request: String  // literal, not the backend's tagged prompt
+    let route: FollowContextRoute?
+    let scope: LiveConversationScope?
+}
+
 /// CompletionSource is the only way a card may appear. All transitions funnel
 /// through AppDelegate.showGenUICard (the @MainActor-equivalent main-thread coordinator).
 enum CompletionSource {
@@ -174,6 +295,9 @@ enum CompletionSource {
     case screenReply
     /// User submitted a prompt that matches a prior result — a choice card, not terminal.
     case preflight
+    /// Exact owned, still-fresh Discord draft reopened only by an explicit
+    /// local "insert the prior answer into Discord" request. Never executes.
+    case contextualDraft(runID: String)
     /// Explicit user reopen via Cursor "Show Last Agent! Reply" IPC.
     case userReopen
 }
@@ -195,7 +319,8 @@ enum TerminalVerdict: Equatable {
 }
 
 /// Pure correlation. No file I/O, no UI. Fixture-testable.
-/// Selects the newest summary whose prompt contains this run's exact tag.
+/// Selects the newest summary whose prompt begins with this run's exact
+/// producer header. Tags in untrusted prompt/context body never authorize.
 /// Unrelated newer summaries do not hide the matching terminal.
 /// A missing tag is a fail-closed reject, never a guess from history position.
 struct TerminalCorrelator {
@@ -204,6 +329,24 @@ struct TerminalCorrelator {
     let startLastID: String?
     let startHadSummary: Bool
 
+    /// Accept the observed wire wrapper ([[[RUN:uuid]]]) and the historical
+    /// exact double-bracket form. No substring search, no malformed wrapper,
+    /// no adjacent duplicate/foreign producer headers. A quoted tag later in
+    /// normal task/context text belongs to that data, not producer identity.
+    static func hasLeadingProducerTag(_ prompt: String, expectedTag: String) -> Bool {
+        guard UpstreamStop.validRunTag(expectedTag) else { return false }
+        let wrapped = "[\(expectedTag)]"
+        let length: Int
+        if prompt.hasPrefix(wrapped) { length = wrapped.count }
+        else if prompt.hasPrefix(expectedTag) { length = expectedTag.count }
+        else { return false }
+        let rest = prompt.dropFirst(length)
+        guard rest.isEmpty || rest.first?.isWhitespace == true else { return false }
+        let firstContent = rest.drop(while: { $0.isWhitespace })
+        guard !firstContent.hasPrefix("[[RUN:"), !firstContent.hasPrefix("[[[RUN:") else { return false }
+        return true
+    }
+
     func classify(_ entries: [AgentTaskEntry]) -> TerminalVerdict {
         // Newest-match first. Early exit. Same shape as the Rust candidate bench
         // without introducing FFI (real history is ~20 rows; both languages are
@@ -211,7 +354,8 @@ struct TerminalCorrelator {
         for e in entries.reversed() {
             guard (e.isSummary ?? false) == false,
                   let summary = e.summary, !summary.isEmpty,
-                  let prompt = e.prompt, prompt.contains(identity.tag) else { continue }
+                  let prompt = e.prompt,
+                  Self.hasLeadingProducerTag(prompt, expectedTag: identity.tag) else { continue }
             let wasUnfinishedStart = (e.id == startLastID && !startHadSummary)
             let isNewID = !knownIDs.contains(e.id)
             guard isNewID || wasUnfinishedStart else {
@@ -441,7 +585,6 @@ final class SettingsWindowController: NSWindowController {
     private var urlField: NSTextField!
     private var modelField: NSTextField!
     private var fallbackField: NSTextField!
-    private var keyField: NSSecureTextField!
     private var targetPopup: NSPopUpButton!
     private var liveCheck: NSButton!
     private var loopCheck: NSButton!
@@ -451,11 +594,41 @@ final class SettingsWindowController: NSWindowController {
     private var onSave: (BubbleConfig) -> Void
     private var cfg: BubbleConfig
 
-    init(config: BubbleConfig, onSave: @escaping (BubbleConfig) -> Void) {
+    // LANE-SET: existing Settings window gains an AI Providers section.
+    // Full editing stays in ProviderSettingsWindowController (no duplicate window).
+    private(set) var providersPane: ProvidersPaneView?
+    private let onOpenProviders: (() -> Void)?
+    private let onOpenMemory: (() -> Void)?
+    private let onOpenMCP: (() -> Void)?
+    private let paneStore: ProviderStore
+    private var builtinProviderWC: ProviderSettingsWindowController?
+
+    /// Shift applied to the original form rows so the AI Providers section fits
+    /// above the existing Copy / Save row without moving those two buttons.
+    private static let providersBand: CGFloat = 272
+    /// Optional, ephemeral connection template fields for explicit import.
+    /// The legacy configuration file is never opened.
+    private var legacyRevealed = false  // beginner default: legacy rows hidden
+    private var legacyViews: [NSView] = []
+
+    init(
+        config: BubbleConfig,
+        onSave: @escaping (BubbleConfig) -> Void,
+        openProviders: (() -> Void)? = nil,
+        providerStore: ProviderStore? = nil,
+        openMemory: (() -> Void)? = nil,
+        openMCP: (() -> Void)? = nil
+    ) {
         self.cfg = config
         self.onSave = onSave
+        self.onOpenProviders = openProviders
+        self.onOpenMemory = openMemory
+        self.onOpenMCP = openMCP
+        // Same default URL as AppDelegate.openProviderSettings. Tests inject a
+        // temp-url MockSecretStore store; production uses KeychainStore.
+        self.paneStore = providerStore ?? ProviderStore(secrets: KeychainStore())
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 416),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 416 + Self.providersBand),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -463,64 +636,133 @@ final class SettingsWindowController: NSWindowController {
         win.title = "SoloDive Settings — Built on Agent! Framework"
         win.center()
         super.init(window: win)
+        win.delegate = self
+        if openMemory != nil || openMCP != nil {
+            let accessory = NSTitlebarAccessoryViewController()
+            var buttons: [NSView] = []
+            if openMemory != nil {
+                let b = NSButton(title: "Memory Manager…", target: self, action: #selector(openMemoryClicked))
+                b.bezelStyle = .rounded; b.sizeToFit(); buttons.append(b)
+            }
+            if openMCP != nil {
+                let b = NSButton(title: "MCP Manager…", target: self, action: #selector(openMCPClicked))
+                b.bezelStyle = .rounded; b.sizeToFit(); buttons.append(b)
+            }
+            let row = NSStackView(views: buttons)
+            row.orientation = .horizontal
+            row.spacing = 6
+            row.frame.size = row.fittingSize
+            accessory.view = row
+            accessory.layoutAttribute = .right
+            win.addTitlebarAccessoryViewController(accessory)
+        }
         buildUI(win)
     }
 
+    @objc private func openMemoryClicked() { onOpenMemory?() }
+    @objc private func openMCPClicked() { onOpenMCP?() }
+
     required init?(coder: NSCoder) { fatalError() }
 
+    deinit {
+        window?.delegate = nil
+    }
+
     private func buildUI(_ win: NSWindow) {
+        let band = Self.providersBand
         let v = NSView(frame: win.contentView!.bounds)
         v.autoresizingMask = [.width, .height]
-        func addLabel(_ text: String, y: CGFloat) {
+        func addLabel(_ text: String, y: CGFloat) -> NSTextField {
             let l = NSTextField(labelWithString: text)
-            l.frame = NSRect(x: 24, y: y, width: 120, height: 22)
+            l.frame = NSRect(x: 24, y: y + band, width: 120, height: 22)
             l.font = .systemFont(ofSize: 12.5, weight: .medium)
             v.addSubview(l)
+            return l
         }
-        addLabel("AI Preset:", y: 366)
-        presetPopup = NSPopUpButton(frame: NSRect(x: 150, y: 363, width: 320, height: 26))
+        let presetLabel = addLabel("AI Preset:", y: 366)
+        presetPopup = NSPopUpButton(frame: NSRect(x: 150, y: 363 + band, width: 320, height: 26))
         presetPopup.addItems(withTitles: ["Z.ai Coding Plan (glm-5.3-flash)", "Agnes (agnes-3.0-flash)", "Local Ollama", "Custom"])
         presetPopup.target = self
         presetPopup.action = #selector(presetChanged)
         v.addSubview(presetPopup)
 
-        addLabel("Base URL:", y: 328)
-        urlField = NSTextField(frame: NSRect(x: 150, y: 326, width: 320, height: 24))
+        let urlLabel = addLabel("Base URL:", y: 328)
+        urlField = NSTextField(frame: NSRect(x: 150, y: 326 + band, width: 320, height: 24))
         v.addSubview(urlField)
 
-        addLabel("Main Model:", y: 294)
-        modelField = NSTextField(frame: NSRect(x: 150, y: 292, width: 320, height: 24))
+        let modelLabel = addLabel("Main Model:", y: 294)
+        modelField = NSTextField(frame: NSRect(x: 150, y: 292 + band, width: 320, height: 24))
         v.addSubview(modelField)
 
-        addLabel("Fallback Model:", y: 260)
-        fallbackField = NSTextField(frame: NSRect(x: 150, y: 258, width: 320, height: 24))
+        let fallbackLabel = addLabel("Fallback Model:", y: 260)
+        fallbackField = NSTextField(frame: NSRect(x: 150, y: 258 + band, width: 320, height: 24))
         v.addSubview(fallbackField)
 
-        addLabel("API Key:", y: 226)
-        keyField = NSSecureTextField(frame: NSRect(x: 150, y: 224, width: 320, height: 24))
-        keyField.placeholderString = "Stored locally (chmod 600), never logged"
-        v.addSubview(keyField)
+        let providerHint = NSTextField(wrappingLabelWithString:
+            "Template only. Set keys in AI Providers; old settings are not imported.")
+        providerHint.frame = NSRect(x: 150, y: 218 + band, width: 320, height: 38)
+        providerHint.font = .systemFont(ofSize: 11)
+        providerHint.textColor = .secondaryLabelColor
+        v.addSubview(providerHint)
+
+        // Progressive disclosure: template fields, never a plaintext key.
+        legacyViews = [presetLabel, presetPopup, urlLabel, urlField,
+                       modelLabel, modelField, fallbackLabel, fallbackField, providerHint]
 
         addLabel("Control Mode:", y: 190)
-        targetPopup = NSPopUpButton(frame: NSRect(x: 150, y: 187, width: 320, height: 26))
+        targetPopup = NSPopUpButton(frame: NSRect(x: 150, y: 187 + band, width: 320, height: 26))
         targetPopup.addItems(withTitles: ["Live Mac Control (Agent!)", "Sandbox"])
         v.addSubview(targetPopup)
 
         liveCheck = NSButton(checkboxWithTitle: "Live Voice Mode (auto-send after 1.4s silence)", target: nil, action: nil)
-        liveCheck.frame = NSRect(x: 150, y: 154, width: 330, height: 22)
+        liveCheck.frame = NSRect(x: 150, y: 154 + band, width: 330, height: 22)
         v.addSubview(liveCheck)
 
         loopCheck = NSButton(checkboxWithTitle: "Continuous hands-free re-arm (say \"stop\" to end)", target: nil, action: nil)
-        loopCheck.frame = NSRect(x: 150, y: 128, width: 330, height: 22)
+        loopCheck.frame = NSRect(x: 150, y: 128 + band, width: 330, height: 22)
         v.addSubview(loopCheck)
 
         speakCheck = NSButton(checkboxWithTitle: "Speak confirmations (echo-suppressed TTS)", target: nil, action: nil)
-        speakCheck.frame = NSRect(x: 150, y: 102, width: 330, height: 22)
+        speakCheck.frame = NSRect(x: 150, y: 102 + band, width: 330, height: 22)
         v.addSubview(speakCheck)
 
-        localCheck = NSButton(checkboxWithTitle: "Instant local commands (open app, scroll, volume)", target: nil, action: nil)
-        localCheck.frame = NSRect(x: 150, y: 76, width: 330, height: 22)
+        localCheck = NSButton(checkboxWithTitle: "Reviewed local app opening (background)", target: nil, action: nil)
+        localCheck.frame = NSRect(x: 150, y: 76 + band, width: 330, height: 22)
         v.addSubview(localCheck)
+
+        // LANE-SET native section break + AI Providers pane.
+        let sep = NSBox()
+        sep.boxType = .separator
+        sep.frame = NSRect(x: 20, y: 324, width: 460, height: 4)
+        v.addSubview(sep)
+
+        let sectionLabel = NSTextField(labelWithString: "AI Providers")
+        sectionLabel.frame = NSRect(x: 24, y: 330, width: 200, height: 18)
+        sectionLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        sectionLabel.setAccessibilityLabel("AI Providers section")
+        v.addSubview(sectionLabel)
+
+        let legacyToggle = NSButton(checkboxWithTitle: "Connection template (no key)", target: self, action: #selector(toggleLegacy))
+        legacyToggle.frame = NSRect(x: 240, y: 330, width: 240, height: 18)
+        legacyToggle.font = .systemFont(ofSize: 11)
+        legacyToggle.setAccessibilityLabel("Show or hide optional connection template fields")
+        v.addSubview(legacyToggle)
+
+        let paneFrame = NSRect(x: 24, y: 56, width: 452, height: 260)
+        let pane = ProvidersPaneView(
+            frame: paneFrame,
+            store: paneStore,
+            onOpenProviders: { [weak self] in
+                if let cb = self?.onOpenProviders {
+                    cb()
+                } else {
+                    self?.openBuiltinProviderWindow()
+                }
+            }
+        )
+        pane.onImportLegacy = { [weak self] in self?.importLegacyFromFields() }
+        v.addSubview(pane)
+        providersPane = pane
 
         let copyBtn = NSButton(title: "Copy URL + Models", target: self, action: #selector(copySummary))
         copyBtn.frame = NSRect(x: 24, y: 24, width: 150, height: 30)
@@ -540,6 +782,20 @@ final class SettingsWindowController: NSWindowController {
 
         win.contentView = v
         syncFromConfig()
+        pane.refresh()
+        applyLegacyHidden()
+    }
+
+    /// Beginner default hides the optional connection template fields.
+    /// Explicit import uses only user-entered provider metadata.
+    private func applyLegacyHidden() {
+        for view in legacyViews { view.isHidden = legacyRevealed == false }
+        // Separator + section title stay. Toggle always visible.
+    }
+
+    @objc private func toggleLegacy() {
+        legacyRevealed.toggle()
+        applyLegacyHidden()
     }
 
     private func syncFromConfig() {
@@ -552,7 +808,6 @@ final class SettingsWindowController: NSWindowController {
         urlField.stringValue = cfg.baseUrl
         modelField.stringValue = cfg.model
         fallbackField.stringValue = cfg.fallbackModel
-        keyField.stringValue = cfg.apiKey
         targetPopup.selectItem(at: cfg.controlTarget == "sandbox" ? 1 : 0)
         liveCheck.state = cfg.liveVoice ? .on : .off
         loopCheck.state = cfg.continuousLoop ? .on : .off
@@ -566,7 +821,7 @@ final class SettingsWindowController: NSWindowController {
             cfg.preset = "zai"
             urlField.stringValue = "https://api.z.ai/api/coding/paas/v4"
             modelField.stringValue = "glm-5.3-flash"
-            fallbackField.stringValue = "glm-5.3-flashx-legal"
+            fallbackField.stringValue = ""
         case 1:
             cfg.preset = "agnes"
             urlField.stringValue = "https://apihub.agnes-ai.com/v1"
@@ -593,17 +848,98 @@ final class SettingsWindowController: NSWindowController {
         cfg.baseUrl = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.model = modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.fallbackModel = fallbackField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        cfg.apiKey = keyField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.controlTarget = targetPopup.indexOfSelectedItem == 1 ? "sandbox" : "live_mac"
         cfg.liveVoice = liveCheck.state == .on
         cfg.continuousLoop = loopCheck.state == .on
         cfg.speakReplies = speakCheck.state == .on
         cfg.localCommands = localCheck.state == .on
-        saveConfig(cfg)
+        guard saveConfig(cfg) else {
+            statusField.stringValue = "Preferences not saved"
+            return
+        }
         onSave(cfg)
-        statusField.stringValue = "Saved (chmod 600)"
+        statusField.stringValue = "Preferences saved"
+        // Save never writes the provider store. Pane re-reads disk on next refresh.
+        providersPane?.refresh()
+    }
+
+    // MARK: - LANE-SET AI Providers wiring
+
+    private var currentPresetID: String {
+        switch presetPopup.indexOfSelectedItem {
+        case 0: return "zai"
+        case 1: return "agnes"
+        case 2: return "ollama"
+        default: return "custom"
+        }
+    }
+
+    /// Snapshot of current optional template fields, not legacy disk data.
+    /// No key input or lookup occurs here.
+    func currentLegacySnapshot() -> LegacyPresetSnapshot {
+        LegacyPresetSnapshot(
+            preset: currentPresetID,
+            baseUrl: urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: modelField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            fallbackModel: fallbackField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            hadApiKey: false
+        )
+    }
+
+    /// Internal so offline tests can drive the same path as the pane button.
+    @discardableResult
+    func importLegacyFromFields() -> [String] {
+        guard let pane = providersPane else { return [] }
+        let notes = pane.importLegacy(currentLegacySnapshot())
+        if let first = notes.first {
+            statusField.stringValue = first
+        }
+        return notes
+    }
+
+    /// Fallback only when no AppDelegate callback was injected (standalone / QA).
+    /// Production openSettings always injects the existing providerWC path, so
+    /// this does not create a duplicate window in the app.
+    private func openBuiltinProviderWindow() {
+        if builtinProviderWC == nil {
+            builtinProviderWC = ProviderSettingsWindowController(
+                store: paneStore,
+                agentSnap: AgentRuntimeAdapter.snapshot()
+            )
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        builtinProviderWC?.showWindow(nil)
+        builtinProviderWC?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    override func showWindow(_ sender: Any?) {
+        providersPane?.refresh()
+        super.showWindow(sender)
     }
 }
+
+extension SettingsWindowController: NSWindowDelegate {
+    func windowDidBecomeKey(_ notification: Notification) {
+        // Pick up edits made in ProviderSettingsWindowController.
+        providersPane?.refresh()
+    }
+}
+
+#if AGENT_TEST
+// LANE-SET observation only. Same-file private access. No production behavior.
+extension SettingsWindowController {
+    var qaBuiltinProviderWCIsNil: Bool { builtinProviderWC == nil }
+    var qaPaneExists: Bool { providersPane != nil }
+    var qaOpenButtonTitle: String? { providersPane?.openButton.title }
+    func qaSavePreferences() { saveClicked() }
+    var qaHasLegacySecureField: Bool {
+        func contains(_ view: NSView) -> Bool {
+            view is NSSecureTextField || view.subviews.contains(where: contains)
+        }
+        return window?.contentView.map(contains) ?? false
+    }
+}
+#endif
 
 final class DraggableAppIconView: NSView, NSDraggingSource {
     private let appURL: URL
@@ -796,20 +1132,23 @@ final class MagicWizardWindowController: NSWindowController {
             ),
             CheckRow(
                 title: "Companion Apps (Agent! + 2nd Cursor)",
-                detail: appsOK ? "Agent! and Agent! Cursor running ✓" : "Click to launch Agent! and Agent! Cursor",
+                detail: appsOK ? "Agent! and Agent! Cursor running ✓" : "Use Open Agent! separately (may resume saved tasks)",
                 ok: appsOK,
-                actionTitle: "Start Apps",
+                actionTitle: "Start Cursor",
                 paneURL: nil,
                 action: {
-                    for path in ["/Applications/Agent!.app", "/Applications/Agent! Cursor.app"] {
-                        let u = URL(fileURLWithPath: path)
-                        if FileManager.default.fileExists(atPath: u.path) {
-                            if wizardHeld {
-                agentLaunchCount += 1
-                agentEventLog("HELD suppress openApplication")
-            } else {
-                NSWorkspace.shared.openApplication(at: u, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-            }
+                    for (id, paths) in [
+                        (CompanionLaunchPolicy.cursorID, ["/Applications/Agent! Cursor.app"])
+                    ] {
+                        let plan = CompanionLaunchPolicy.decide(
+                            expectedID: id, paths: paths,
+                            running: CompanionLaunchPolicy.observedRunning(),
+                            held: wizardHeld, intent: .background,
+                            bundleIDAt: CompanionLaunchPolicy.bundleID(at:))
+                        if case .launch(let url, let activates) = plan {
+                            NSWorkspace.shared.openApplication(
+                                at: url, configuration: CompanionLaunchPolicy.configuration(activates: activates),
+                                completionHandler: nil)
                         }
                     }
                 }
@@ -980,6 +1319,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private var currentTodos: [TodoItem] = []
     private var lastTaskPrompt = ""
     private var lastTaskSummary = ""
+    /// P0 conversation continuity. Captured only after a verified same-conversation
+    /// terminal. Frozen on the next follow-up. Fresh / explicitly new task resets.
+    /// Never stale / abandoned / cross-project. Quote previous text as untrusted data.
+    private var conversationBoundary = ConversationProjectBoundary()
+    // Independent of origin/permit. Keep the exact old pin through a scope
+    // switch so a not-yet-dispatched task cannot become a standalone fallback.
+    private var activeTaskProjectPin: String?
+    private var conversation: ScopedConversation<LiveConversationScope>?
+    private var activeConversationOrigin: ActiveConversationOrigin?
+    private var pendingCardFollowRequest: String?
+    private var followContextDelivery: FollowContextDelivery<LiveConversationScope>?
+    /// Kept solely for the text-only path after exact fresh binding/consume.
+    /// Its actual outgoing text is previewed for per-task provider consent.
+    private var pendingFollowEnvelope: String?
+    private var currentFreshRequest: String?
+    /// Read-only origin proof captured at this run's actual submit, never
+    /// inferred from previousFrontApp or the app visible at completion/Copy.
+    private let discordDraftTransport = AXDiscordDraftTransport()
+    private var discordDraftOrigin: DiscordInsert.Origin<AXDiscordDraftTransport.Handle>?
+    // Opaque shared ownership plus exact original target proof (no retained
+    // raw draft/value). Unknown AX result must not be bypassed by a new task.
+    private var discordUnresolved: (lease:SharedExecutionLease,
+        target:DiscordInsert.Snapshot<AXDiscordDraftTransport.Handle>,expectedDigest:String)?
+    private var discordOriginRunID: String?
     private var genAutoHideWork: DispatchWorkItem?
     private var islandCollapseWork: DispatchWorkItem?
     private var islandTrackingArea: NSTrackingArea?
@@ -996,12 +1359,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private var hotKeyToggleRef: EventHotKeyRef?
     private var hotKeyMicRef: EventHotKeyRef?
     private var historyIndex: Int = -1
+    // Arrow recall stays in the current local conversation boundary only.
+    // The historical on-disk raw prompt history is not imported or
+    // appended. Existing config data is left untouched for explicit migration.
+    private var scopedRecentPrompts: [String] = []
     private var rearmAfterTTS = false
 
     // Phase 1: presentation coordinator state. Main thread only.
     private var uiGeneration = 0
     private var cardToken = UUID()
     private var activeRunID = ""
+    // Explicit user-selected local scope. No default capture and no history import.
+    private var localHistoryScope: HistoryMemoryScope?
+    private var historyCapture: (id: UUID, tag: String, scope: HistoryMemoryScope)?
+    private lazy var localHistory = HistoryMemoryStore(directory: agentTestDir()
+        .appendingPathComponent("Library/Application Support/SoloDive/LocalHistory", isDirectory: true))
+    private var historyMemoryWC: HistoryMemoryWindowController?
+    private var runTimelineWC: RunReceiptTimelineWindowController?
+
     private var activeIdentity: RunIdentity?
     private var activeRunKnownIDs: Set<String> = []
     private var activeRunStartEntryID: String?
@@ -1015,6 +1390,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private var textOnlyEngine: TextOnlyTaskEngine?
     /// LANE-MANUAL: set only on uncertain / unsupported AXConfirm. Never a Return fallback.
     var manualSubmit = ManualSubmit.State()
+    // R21 session-local context staging. Never stored in preference/history.
+    private let localContextSlot = LocalContextDraftSlot()
+    private var localContextWindow: LocalContextPickerWindowController?
+    // R19 read-only exact target selection and passive one-use outline.
+    private var nativeTeachHost: NativeTeachHost?
+    private var teachReviewWindow: TeachReviewWindowController?
     private var taskRouteMode: TaskRouteMode = TaskRouteStore.load()
     private var lastHistoryDecodeOK = true
     private var activeIsSpawnedWeb = false
@@ -1027,6 +1408,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// island submit. A second genFollowUp(with:) for the same token is a
     /// duplicate and is refused. Reset when a new card is presented.
     private var followUpConsumedToken: UUID?
+    /// P0 one in-flight executor. No silent queue. Local-only stop still blocks.
+    let runGate = RunGate()
+    // Explicit user takeover, not a guessed keyboard/mouse monitor. It
+    // independently blocks new submissions until reviewed new-task resume.
+    private var explicitTakeover = ExplicitTakeoverInterlock()
+    private var takeoverMenuItem: NSMenuItem?
+    /// The exact Agent! process incarnation that we attempted to submit to.
+    /// Never choose a replacement running process when Stop is clicked.
+    private var submittedAgentProcess: (tag: String, identity: UpstreamProcessIdentity)?
     /// P1-2: only restore the island if it was visible when the card was presented.
     private var wasIslandVisible = false
     private let resultLedger = TerminalResultLedger()
@@ -1061,7 +1451,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     ]
     var agentTaskHistoryURL: URL { agentTestDir().appendingPathComponent("Library/Application Support/Agent/task_history.json") }
     var skydiveStatusURL: URL { agentTestDir().appendingPathComponent(".cache/skydive-status.json") }
-    private var skydiveWebBin: URL { agentTestDir().appendingPathComponent(".local/bin/skydive-web") }
 
     private var fixtureWindow: NSWindow?
 
@@ -1136,7 +1525,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         synthesizer.delegate = self
         // At most one ordinary macOS AX prompt on first unheld startup.
         // Never in polling. Never accepted programmatically. User decides.
-        if !AXIsProcessTrusted() {
+        if taskRouteMode != .textOnly, !AXIsProcessTrusted() {
             let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
             agentEventLog("AX ordinary-prompt once")
@@ -1197,7 +1586,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         )
         #endif
         startAccessibilitySelfDetect()
-        showBubble()
+        collapseIsland()
+        panel.orderFrontRegardless()
         agentEventLog("LAUNCH pid=\(ProcessInfo.processInfo.processIdentifier)")
         // Restart diagnosis: last-gasp + heartbeat so a silent death is visible.
         func lastGasp() {
@@ -1210,6 +1600,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { nativeTeachHost?.shutDown() }
+        }
         agentEventLog("TERMINATE pid=\(ProcessInfo.processInfo.processIdentifier)")
         if let m = escapeMonitor {
             NSEvent.removeMonitor(m)
@@ -1219,7 +1612,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     /// Cursor → Bubble IPC. Explicit user reopen is always permitted.
     @objc private func onShowLastReply(_ note: Notification) {
-        if agentHeld || isFixtureBuild { return }
+        guard !isFixtureBuild, !runGate.isBusy, !runGate.upstreamUnconfirmed,
+              CompanionLaunchPolicy.acceptsShowReply(
+                receiverID: Bundle.main.bundleIdentifier,
+                receiverPID: ProcessInfo.processInfo.processIdentifier,
+                targetID: note.userInfo?["targetBundleID"] as? String,
+                targetPID: (note.userInfo?["targetPID"] as? NSNumber)?.int32Value,
+                held: agentHeld) else { return }
         agentEventLog("IPC showLastReply")
         guard let data = try? Data(contentsOf: agentTaskHistoryURL),
               let entries = try? JSONDecoder().decode([AgentTaskEntry].self, from: data) else {
@@ -1232,7 +1631,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             agentEventLog("IPC empty-summary")
             return
         }
-        lastTaskPrompt = entry.prompt ?? lastTaskPrompt
         showGenUICard(title: "SoloDive · Last Reply", summary: summary, preflightRepeat: false, source: .userReopen)
     }
 
@@ -1298,8 +1696,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         check("prompt-only", corr.classify(e2), .reject(reason: "no-producer-tag"))
 
         // 3. Cancelled A finishing during B: B looks for B tag, sees only A tag → fail closed
-        let idA = RunIdentity.make(runID: "run-A")
-        let idB = RunIdentity.make(runID: "run-B")
+        let idA = RunIdentity.make(runID: UUID().uuidString)
+        let idB = RunIdentity.make(runID: UUID().uuidString)
         let corrB = TerminalCorrelator(
             identity: idB, knownIDs: ["base"], startLastID: "base", startHadSummary: true)
         let lateA = [
@@ -1370,9 +1768,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// Display change / reconfigure / screen wake. Internal so WakeTests can
     /// drive the same selector the notifications use.
     @objc func screensChanged() {
+        invalidateTeachPresentation("Display changed — teach cleared.")
         // All display-change / UI transitions pass through the same funnel as present/dismiss.
         // LANE-WAKE: a display change invalidates in-flight delayed UI work and
         // any frame captured on a screen that may no longer exist.
+        if let tag = runGate.activeRunTag, runGate.isBusy {
+            let uncertain = runGate.mayHaveDispatched || runGate.route != .agent
+            if case .cancelRequested = runGate.phase {
+                // No new run is permitted while Stop is pending. Preserve both
+                // the exact cancellation interlock and history until its callback.
+                // A display change does not itself acknowledge cancellation.
+                agentEventLog("DISPLAY preserved pending cancellation")
+            } else {
+                _ = settleRun(tag: tag, generation: uiGeneration, success: false,
+                              reason: "Desktop changed during run", uncertain: uncertain)
+            }
+        }
         uiGeneration &+= 1
         wakeCancelStaleDelayedWork()
         if isThinkingActive {
@@ -1430,6 +1841,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// Cancel delayed UI callbacks that must not fire into a stale screen or
     /// after sleep. Idempotent. Safe before buildPanel().
     func wakeCancelStaleDelayedWork() {
+        // Display/sleep invalidation also expires all prior target permits.
+        conversation = nil
+        activeConversationOrigin = nil
+        pendingCardFollowRequest = nil
+        followContextDelivery = nil
+        pendingFollowEnvelope = nil
+        currentFreshRequest = nil
+        discordDraftOrigin = nil
+        discordOriginRunID = nil
+        currentCard?.onInsertDiscord = nil
         calloutTypeTimer?.invalidate()
         calloutTypeTimer = nil
         calloutAutoHideWork?.cancel()
@@ -1452,6 +1873,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// stale. Clears the thinking spinner so it cannot survive sleep as a stuck
     /// state. Safety hold, control file, and Agent! are untouched.
     func wakePrepareForSleep() {
+        invalidateTeachPresentation("Sleeping — teach cleared.")
+        localContextSlot.clearScope()
+        if let tag = runGate.activeRunTag, runGate.isBusy {
+            let uncertain = runGate.mayHaveDispatched || runGate.route != .agent
+            if case .cancelRequested = runGate.phase {
+                // No new run is permitted while Stop is pending. Preserve both
+                // the exact cancellation interlock and history until its callback.
+                // A display change does not itself acknowledge cancellation.
+                agentEventLog("DISPLAY preserved pending cancellation")
+            } else {
+                _ = settleRun(tag: tag, generation: uiGeneration, success: false,
+                              reason: "Desktop changed during run", uncertain: uncertain)
+            }
+        }
         uiGeneration &+= 1
         wakeCancelStaleDelayedWork()
         if isThinkingActive {
@@ -1716,43 +2151,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func rebuildTodoRows() {
-        todoStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let items = currentTodos.isEmpty ? [TodoItem(text: "Preparing task plan…", done: false)] : currentTodos
-        var foundActive = false
-        for item in items.prefix(6) {
+    /// Display only this exact run's local receipts; never translate planned
+    /// steps or backend thought text into fabricated progress checkmarks.
+    private func rebuildTodoRows() { populateReceiptRows(todoStack) }
+
+    private func populateReceiptRows(_ stack: NSStackView?) {
+        guard let stack else { return }
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let snapshot = runGate.timelineSnapshot()
+        let exact = activeIdentity != nil && activeIdentity?.tag == runGate.activeRunTag
+        let receipts = RunReceiptText.compactReceipts(snapshot, exactCurrent: exact)
+        func row(title: String, detail: String, icon: String) {
             let row = NSStackView()
             row.orientation = .horizontal
-            row.spacing = 8
             row.alignment = .centerY
-
-            let iconView = NSImageView()
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-            iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
-            iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
-
-            let label = NSTextField(labelWithString: item.text)
-            label.font = .systemFont(ofSize: 12.0, weight: item.done ? .regular : .medium)
+            row.spacing = 8
+            let image = NSImageView()
+            image.translatesAutoresizingMaskIntoConstraints = false
+            image.widthAnchor.constraint(equalToConstant: 14).isActive = true
+            image.heightAnchor.constraint(equalToConstant: 14).isActive = true
+            image.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+            image.contentTintColor = .secondaryLabelColor
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 11.5, weight: .medium)
             label.lineBreakMode = .byTruncatingTail
-
-            if item.done {
-                iconView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Done")
-                iconView.contentTintColor = NSColor.systemGreen
-                label.textColor = NSColor.white.withAlphaComponent(0.60)
-            } else if !foundActive {
-                foundActive = true
-                iconView.image = NSImage(systemSymbolName: "circle.inset.filled", accessibilityDescription: "In Progress")
-                iconView.contentTintColor = NSColor.systemCyan
-                label.textColor = NSColor.white.withAlphaComponent(0.95)
-            } else {
-                iconView.image = NSImage(systemSymbolName: "circle", accessibilityDescription: "Pending")
-                iconView.contentTintColor = NSColor.white.withAlphaComponent(0.35)
-                label.textColor = NSColor.white.withAlphaComponent(0.50)
-            }
-
-            row.addArrangedSubview(iconView)
+            label.textColor = .labelColor
+            label.toolTip = detail
+            label.setAccessibilityLabel(title + ". " + detail)
+            row.addArrangedSubview(image)
             row.addArrangedSubview(label)
-            todoStack.addArrangedSubview(row)
+            stack.addArrangedSubview(row)
+        }
+        if receipts.isEmpty {
+            if exact {
+                row(title: "No observed receipts yet", detail: "Nothing is inferred", icon: "clock")
+            } else {
+                row(title: "Preparing local request", detail: "No dispatch confirmed for this run", icon: "clock")
+            }
+        } else {
+            for receipt in receipts {
+                row(title: RunReceiptText.title(receipt), detail: RunReceiptText.detail(receipt),
+                    icon: RunReceiptText.symbol(receipt.kind))
+            }
         }
     }
 
@@ -1766,7 +2206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         todoContainer.isHidden = false
         rebuildTodoRows()
 
-        let rows = max(2, min(6, currentTodos.count))
+        let rows = 4 // bounded recent receipt list, stable geometry
         let listH = CGFloat(rows) * 21.0 + 10.0
         let m = notchMetrics(for: panel.screen ?? NSScreen.main)
         let targetW: CGFloat = 460
@@ -1793,7 +2233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             leftWingLabel.animator().alphaValue = 0.0
             islandLabel.alignment = .left
             islandLabel.animator().frame = NSRect(x: 50, y: headerY + 5, width: targetW - 70, height: 18)
-            islandLabel.stringValue = "To Do Roller  ·  Live Progress"
+            islandLabel.stringValue = "Task receipts"
             islandLabel.animator().alphaValue = 1.0
             todoContainer.animator().frame = NSRect(x: 18, y: 10, width: targetW - 36, height: listH)
             todoContainer.animator().alphaValue = 1.0
@@ -1824,10 +2264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             height: targetH
         )
 
-        panel.makeKeyAndOrderFront(nil)
         if focusInput {
+            panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             panel.makeFirstResponder(input)
+        } else {
+            panel.orderFrontRegardless()
         }
 
         let rowY: CGFloat = 10
@@ -1870,7 +2312,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ")
     }
 
-    private func abandonActiveRun(reason: String) {
+    private func abandonActiveRun(reason: String, preservingHistoryTag: String? = nil) {
+        activeTaskProjectPin = nil
+        discordDraftOrigin = nil
+        discordOriginRunID = nil
+        conversation = nil
+        activeConversationOrigin = nil
+        pendingCardFollowRequest = nil
+        followContextDelivery = nil
+        pendingFollowEnvelope = nil
+        currentFreshRequest = nil
         guard !activeRunID.isEmpty else { return }
         if let id = activeIdentity {
             abandonedTags.insert(id.tag)
@@ -1878,15 +2329,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 abandonedTags.remove(abandonedTags.first!)
             }
         }
+        // Preserve exact owned history until the Stop callback supplies an outcome.
+        // Other abandonment is uncertain, never a cancellation acknowledgement.
+        if let capture = historyCapture, capture.tag != preservingHistoryTag,
+           capture.id.uuidString == activeRunID {
+            closeHistoryCapture(tag: capture.tag, status: .uncertain)
+        }
         agentEventLog("RUN abandon run=\(activeRunID) reason=\(reason)")
         activeRunID = ""
         activeIdentity = nil
         activeRunKnownIDs = []
+        pendingFollowEnvelope = nil
         lingeringWatchTimer?.invalidate()
         lingeringWatchTimer = nil
     }
 
-    private func startThinkingState() {
+    private func startThinkingState(textOnly: Bool = false, localLaunch: Bool = false) {
+        let independentRoute = textOnly || localLaunch
         thinkingTimer?.invalidate()
         lingeringWatchTimer?.invalidate()
         lingeringWatchTimer = nil
@@ -1899,11 +2358,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         activeRunID = UUID().uuidString
         activeIdentity = RunIdentity.make(runID: activeRunID)
         activeIsSpawnedWeb = false
-        let snap = loadHistorySnapshot()
+        let snap = independentRoute ? HistorySnapshot(ids: [], lastID: nil, lastHadSummary: false) : loadHistorySnapshot()
         activeRunKnownIDs = snap.ids
         activeRunStartEntryID = snap.lastID
         activeRunStartHadSummary = snap.lastHadSummary
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: agentTaskHistoryURL.path),
+        if !independentRoute, let attrs = try? FileManager.default.attributesOfItem(atPath: agentTaskHistoryURL.path),
            let mod = attrs[.modificationDate] as? Date {
             thinkingTaskModDate = mod
         } else {
@@ -1917,14 +2376,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         visual.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.58).cgColor
         islandLabel.stringValue = gentleThoughts[0]
 
-        currentTodos = [
-            TodoItem(text: "Analyze task & context", done: true),
+        currentTodos = independentRoute ? [] : [
+            TodoItem(text: "Analyze task & context", done: false),
             TodoItem(text: "Build execution plan", done: false),
             TodoItem(text: "Run actions in target", done: false),
             TodoItem(text: "Verify & summarize", done: false)
         ]
         isPausedState = false
-        writeControlFile(paused: false, stop: false)
+        submittedAgentProcess = nil
+        // No untagged shared control-file reset. It could resume another run.
         showCornerTodoHUD()
 
         thinkingTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] t in
@@ -1933,13 +2393,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 return
             }
             let elapsed = Date().timeIntervalSince(self.thinkingStartedAt)
+            if independentRoute {
+                // Explicit local and text-only requests never inspect Agent!
+                // history/status. Only their own worker can settle the run.
+                if self.isTodoRolledDown { self.rebuildTodoRows() }
+                self.refreshCornerTodoRows()
+                if !self.isTodoRolledDown {
+                    let label: String
+                    if case .cancelRequested = self.runGate.phase {
+                        label = localLaunch ? "Open stop requested" : "Stopping local text request"
+                    } else if localLaunch {
+                        label = "Awaiting reviewed app open"
+                    } else if self.runGate.timelineSnapshot().records.last?.receipts
+                        .contains(where: { $0.kind == .providerConsentAccepted }) == true {
+                        label = "Text request · awaiting outcome"
+                    } else { label = "Awaiting text consent" }
+                    self.islandLabel.stringValue = String(format: "%@ · %.0fs", label, elapsed)
+                }
+                return
+            }
             if let attrs = try? FileManager.default.attributesOfItem(atPath: self.agentTaskHistoryURL.path),
                let mod = attrs[.modificationDate] as? Date,
                mod != self.thinkingTaskModDate {
                 self.thinkingTaskModDate = mod
                 // A prompt-only append is not a terminal result. Only a NEW summary presents.
-                if self.tryPresentTerminalResultForActiveRun() {
-                    self.currentTodos = self.currentTodos.map { TodoItem(text: $0.text, done: true) }
+                if self.runGate.route == .agent && self.tryPresentTerminalResultForActiveRun() {
+                    if let tag = self.activeIdentity?.tag {
+                        self.runGate.markCompleted(runTag: tag)
+                    }
                     if self.isTodoRolledDown { self.rebuildTodoRows() }
                     self.refreshCornerTodoRows()
                     self.stopThinkingState(doneLabel: "Done ✓")
@@ -1948,45 +2429,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 }
             }
             if elapsed > 60.0 {
-                // UI thinking ends; the run stays alive so a late terminal can still present.
-                stopThinkingState(doneLabel: "Agent!  ·  ⌥Space")
-                self.scheduleHideCornerHUD(delay: 2.0)
-                self.startLingeringTerminalWatch(gen: gen)
-                return
+                // P0: backend may still be running. Do not hide progress or
+                // claim the task ended. Arm the lingering watch once so a late
+                // terminal can still present. Stop remains available.
+                if self.lingeringWatchTimer == nil {
+                    self.startLingeringTerminalWatch(gen: gen)
+                }
+                if !self.isTodoRolledDown {
+                    self.islandLabel.stringValue = String(format: "Awaiting verified result · %.0fs", elapsed)
+                }
             }
             if self.isPausedState {
                 if !self.isTodoRolledDown { self.islandLabel.stringValue = "Paused" }
                 return
             }
-            if let sData = try? Data(contentsOf: self.skydiveStatusURL),
-               let obj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
-               let ts = obj["ts"] as? Double,
-               (ts / 1000.0) > self.thinkingStartedAt.timeIntervalSince1970 {
-                if let rawTodos = obj["todos"] as? [[String: Any]], !rawTodos.isEmpty {
-                    self.currentTodos = rawTodos.map {
-                        TodoItem(text: ($0["text"] as? String) ?? "", done: ($0["done"] as? Bool) ?? false)
-                    }
-                    if self.isTodoRolledDown { self.rebuildTodoRows() }
-                    self.refreshCornerTodoRows()
-                }
-                if let thought = obj["thought"] as? String, !thought.isEmpty, !self.isTodoRolledDown {
-                    let shortThought = thought.replacingOccurrences(of: "Agent! · ", with: "").replacingOccurrences(of: "SoloDive · ", with: "")
-                    self.islandLabel.stringValue = shortThought.count > 22 ? String(shortThought.prefix(20)) + "…" : shortThought
+            if self.runGate.route == .agent, self.runGate.mayHaveDispatched,
+               self.activeIdentity?.tag == self.runGate.activeRunTag,
+               let sData = Self.readBoundedPhaseStatus(at: self.skydiveStatusURL),
+               let report = try? JSONDecoder().decode(BackendPhaseReport.self, from: sData),
+               self.runGate.observeBackendPhase(report) {
+                if self.isTodoRolledDown { self.rebuildTodoRows() }
+                self.refreshCornerTodoRows()
+                if !self.isTodoRolledDown {
+                    let label = report.phase == .queued ? "Backend reported queued" : "Backend reported executing"
+                    self.islandLabel.stringValue = String(format: "%@ · %.0fs", label, elapsed)
                 }
                 return
             }
-            let doneCount = min(3, max(1, Int(elapsed / 3.0) + 1))
-            for i in 0..<self.currentTodos.count {
-                self.currentTodos[i].done = (i < doneCount)
-            }
+            // Only local lifecycle receipts, exact-run status reports, and
+            // observed terminals. No raw backend thought or planned TODO text.
+            // Elapsed time is real; no fabricated progress checkmarks.
             if self.isTodoRolledDown { self.rebuildTodoRows() }
             self.refreshCornerTodoRows()
-            let nextIdx = Int(elapsed / 2.4) % self.gentleThoughts.count
-            if nextIdx != self.thoughtIndex && !self.isTodoRolledDown {
-                self.thoughtIndex = nextIdx
-                self.islandLabel.stringValue = self.gentleThoughts[nextIdx]
+            if !self.isTodoRolledDown {
+                let status: String
+                switch self.runGate.phase {
+                case .submitting:
+                    if self.runGate.timelineSnapshot().records.last?.receipts
+                        .contains(where: { $0.kind == .agentTransportAccepted }) == true {
+                        status = "AX accepted · awaiting backend"
+                    } else {
+                        status = self.runGate.mayHaveDispatched ? "Dispatch attempted · awaiting confirmation" : "Submitting"
+                    }
+                case .queued: status = "Backend reported queued"
+                case .executing: status = self.runGate.route == .agent ? "Backend reported executing" : "Local route active"
+                case .cancelRequested: status = "Stop requested"
+                default: status = "Waiting for verified result"
+                }
+                self.islandLabel.stringValue = String(format: "%@ · %.0fs", status, elapsed)
             }
         }
+    }
+
+    private static func readBoundedPhaseStatus(at url: URL) -> Data? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = (attrs[.size] as? NSNumber)?.intValue, (1...65_536).contains(size),
+              let file = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? file.close() }
+        guard let data = try? file.read(upToCount: 65_537), (1...65_536).contains(data.count) else { return nil }
+        return data
     }
 
     private func stopThinkingState(doneLabel: String, sticky: Bool = false) {
@@ -1996,8 +2498,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         waveView.setThinking(false)
         orbButton.layer?.backgroundColor = NSColor(calibratedRed: 0.14, green: 0.42, blue: 0.98, alpha: 0.95).cgColor
         visual.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        islandLabel.stringValue = doneLabel
-        if sticky { return }
+        islandLabel.stringValue = explicitTakeover.pausedByUser
+            ? "Taken over · \(doneLabel)" : doneLabel
+        if sticky || explicitTakeover.pausedByUser { return }
         if doneLabel != "Agent!  ·  ⌥Space" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) { [weak self] in
                 guard let self, !self.isThinkingActive, !self.isShowingGenUI, !self.isTodoRolledDown else { return }
@@ -2033,15 +2536,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         return btn
     }
 
-    private func findRecentMatchingTask(for prompt: String) -> AgentTaskEntry? {
-        let norm = { (s: String) in s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator: " ") }
-        let target = norm(prompt)
-        guard target.count >= 6,
-              let data = try? Data(contentsOf: agentTaskHistoryURL),
-              let entries = try? JSONDecoder().decode([AgentTaskEntry].self, from: data) else { return nil }
-        return entries.reversed().first {
-            ($0.isSummary ?? false) == false && !($0.summary ?? "").isEmpty && norm($0.prompt ?? "") == target
-        }
+
+    private func verifiedScopedRepeat(for text: String) -> ConversationContext? {
+        guard let pair=conversation, pair.route == .agent,
+              conversationBoundary.matches(activeTaskProjectPin),
+              conversationBoundary.matches(activeConversationOrigin?.projectPin),
+              pair.context.prompt == text, !ContextStore.containsCredentialLike(text),
+              ContextStore.isFresh(pair.context,runID:activeRunID,project:conversationBoundary.pin,
+                                   targetBundleID:pair.scope.bundleID),
+              let observed=observeConversationScope(route:.agent), observed==pair.scope
+        else { return nil }
+        return pair.context
     }
 
     private func formatCleanReply(_ raw: String) -> (headline: String, bullets: [String]) {
@@ -2169,10 +2674,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// user reopen must pass through here. Duplicate terminal result IDs are ignored.
     /// If a card is already visible, a new result updates that same NSPanel.
     @discardableResult
-    func showGenUICard(title: String, summary: String, preflightRepeat: Bool, source: CompletionSource) -> Bool {
+    func showGenUICard(title: String, summary: String, preflightRepeat: Bool, source: CompletionSource,
+                       verifiedContextSuccess: Bool = false) -> Bool {
+        // Correlation below still settles the exact backend run. A scope
+        // switch only removes result content/continuity from the new scope.
+        var title=title, summary=summary
+        if !isFixtureBuild {
+            switch source {
+            case .terminal, .screenReply:
+                (title,summary)=conversationBoundary.terminalDisplay(title:title,summary:summary,
+                    originPin:activeTaskProjectPin)
+            default: break
+            }
+        }
         // Consume first: a duplicate must not cancel the already-visible card's timers.
         let resultID: String
         let runID: String
+        var verifiedDraftReopen = false
         switch source {
         case .terminal(let entryID, let run):
             resultID = entryID
@@ -2192,6 +2710,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         case .preflight:
             resultID = "preflight-\(UUID().uuidString)"
             runID = "preflight"
+        case .contextualDraft(let run):
+            guard !isFixtureBuild, let pair = conversation, pair.context.runID == run,
+                  run == activeRunID, activeConversationOrigin?.runID == run,
+                  conversationBoundary.matches(activeConversationOrigin?.projectPin),
+                  conversationBoundary.matches(activeTaskProjectPin),
+                  let tag = activeIdentity?.tag, runGate.phase == .completed(runTag: tag),
+                  case .discord = pair.scope, pair.route != .textOnly,
+                  ContextStore.isFresh(pair.context, runID: run, project: conversationBoundary.pin,
+                                       targetBundleID: pair.scope.bundleID),
+                  let origin = discordDraftOrigin, origin.isFresh(runID: run, now: Date()),
+                  let now = discordDraftTransport.observe(), now.matchesOrigin(origin.snapshot),
+                  summary == lastTaskSummary, !summary.isEmpty else { return false }
+            verifiedDraftReopen = true
+            resultID = "draft-reopen-\(UUID().uuidString)"
+            runID = run
         case .userReopen:
             resultID = "reopen-\(UUID().uuidString)"
             runID = "reopen"
@@ -2207,18 +2740,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
         cornerTodoPanel.orderOut(nil)
         lastTaskSummary = summary
-        // P1-5: fixture cards are Accept/Dismiss only. Production keeps Fresh/FollowUp/Copy.
+        // P1-5: fixture cards are Accept/Dismiss only. Production keeps Fresh/Copy.
         presVM.fixture = isFixtureBuild
 
         // P0-1: the reducer's armedRunID is Bubble's run UUID (startRun). Feeding
         // resultID (Agent! history id / reopen-UUID / preflight-UUID / screen-id)
         // always hit not-armed and left a Working/Stop card. Ledger dedupe already
         // consumed resultID above. Present with the armed run, or without arming.
+        let resultKind: FollowResultSource
         switch source {
         case .terminal:
             reducePresentation(&presVM, .terminal(id: runID, title: title, summary: summary))
-        case .userReopen, .preflight, .screenReply:
+            if runGate.route == .agent { resultKind = .agentTerminal }
+            else if runGate.route == .text { resultKind = .textTerminal }
+            else { resultKind = .untrustedTerminal }
+        case .screenReply:
             reducePresentation(&presVM, .presentNow(title: title, summary: summary))
+            resultKind = .screenReply
+        case .preflight:
+            reducePresentation(&presVM, .presentNow(title: title, summary: summary))
+            resultKind = .preflight
+        case .userReopen, .contextualDraft:
+            reducePresentation(&presVM, .presentNow(title: title, summary: summary))
+            resultKind = .reopen
+        }
+        let origin = activeConversationOrigin
+        let tag = activeIdentity?.tag
+        let ownedPhase: Bool
+        switch (resultKind, runGate.phase) {
+        case (.agentTerminal, .submitting(let t, _)),
+             (.agentTerminal, .queued(let t, _)),
+             (.agentTerminal, .executing(let t, _)):
+            ownedPhase = tag == t && runGate.mayHaveDispatched
+        case (.textTerminal, .completed(let t)), (.screenReply, .completed(let t)):
+            ownedPhase = tag == t
+        default:
+            ownedPhase = false
+        }
+        let ownedResult = !isFixtureBuild && !runID.isEmpty && runID == activeRunID
+            && origin?.runID == runID && tag != nil && tag == runGate.activeRunTag && ownedPhase
+            && conversationBoundary.matches(origin?.projectPin)
+            && conversationBoundary.matches(activeTaskProjectPin)
+        let safeRequest = origin.map {
+            !ContextStore.containsCredentialLike($0.request) && redactSensitiveText($0.request).redactedCount == 0
+        } == true
+        let safePrior = safeRequest && !ContextStore.containsCredentialLike(summary)
+            && redactSensitiveText(summary).redactedCount == 0
+        // A reported upstream summary is still not verified success. Scope
+        // matching and credential screening are necessary, never sufficient.
+        let trustedResult = ContextStore.mayCapture(source: resultKind, route: origin?.route,
+            owned: ownedResult && safePrior, verifiedSuccess: verifiedContextSuccess)
+        if !verifiedDraftReopen { conversation = nil }
+        pendingCardFollowRequest = nil
+        // Fresh is a review/edit-only staging path for an explicitly owned
+        // literal in this exact scope, not a replay or a context approval.
+        currentFreshRequest = safeRequest &&
+            (trustedResult || verifiedDraftReopen || (ownedResult && resultKind == .agentTerminal))
+            ? origin?.request : nil
+        if case .preflight = source,
+           conversationBoundary.matches(activeTaskProjectPin),
+           !ContextStore.containsCredentialLike(lastTaskPrompt) { currentFreshRequest = lastTaskPrompt }
+        if trustedResult, let origin, let scope = origin.scope, let route = origin.route,
+           let current = observeConversationScope(route: route), current == scope {
+            conversation = ScopedConversation(
+                context: ConversationContext(runID: runID,
+                    prompt: ContextStore.boundedUTF8(origin.request),
+                    result: ContextStore.boundedUTF8(summary),
+                    project: origin.projectPin,
+                    targetBundleID: scope.bundleID,
+                    capturedAt: Date()),
+                scope: scope, route: route
+            )
         }
 
         let readerExpanded = presVM.readerExpanded
@@ -2230,7 +2822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         // No fake typewriter. CompletionCardView paints the full summary.
 
         // Concise Skydive-style spoken lead-in (first sentence only, echo-suppressed)
-        if !preflightRepeat && cfg.speakReplies && !isFixtureBuild {
+        if !preflightRepeat && !verifiedDraftReopen && cfg.speakReplies && !isFixtureBuild {
             let firstSentence = rich.string
                 .components(separatedBy: CharacterSet(charactersIn: ".\n"))
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2267,22 +2859,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         // Production keeps Copy / Fresh / Follow Up. Fixture is Accept/Dismiss only.
         let card = CompletionCardView(frame: NSRect(x: 0, y: 0, width: cardW, height: cardH))
         card.cardToken = cardToken
+        // Only a verified terminal for the actual captured run gets Insert.
+        // It is separate from Copy and retains the immutable originating draft.
+        if (trustedResult || verifiedDraftReopen), taskRouteMode != .textOnly,
+           origin?.route != .textOnly, !manualSubmit.flagged,
+           discordOriginRunID == runID, runID == activeRunID {
+            if let origin = discordDraftOrigin,
+               let bound = DiscordInsert.bind(origin: origin,
+                   current: discordDraftTransport.observe(),
+                   runID: runID, activeRunID: activeRunID, cardToken: cardToken,
+                   draft: summary, verifiedTerminal: true) {
+                card.onInsertDiscord = { [weak self, weak card] in
+                    guard let self, let card else { return }
+                    self.genInsertDiscord(bound, card: card)
+                }
+            } else {
+                card.setDiscordInsertStatus("Discord target unverified — Copy only")
+            }
+        }
         let darkNow = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) != .aqua
         if presVM.dark != darkNow {
             reducePresentation(&presVM, .appearance(dark: darkNow))
         }
         card.apply(presVM)
         card.applyFollowUp(presVM)
-        card.onAccept = { [weak self] in self?.genAccept() }
-        card.onDismiss = { [weak self] in self?.genAccept() }
-        card.onCopy = { [weak self] in self?.genCopy() }
-        card.onFresh = { [weak self] in self?.genRunAgainFresh() }
+        let actionToken = cardToken
+        let dismissCurrent: () -> Void = { [weak self, weak card] in
+            guard let self, let card, self.currentCard === card,
+                  self.isShowingGenUI, self.cardToken == actionToken else { return }
+            self.genAccept()
+        }
+        card.onAccept = dismissCurrent
+        card.onDismiss = dismissCurrent
+        let copyToken = cardToken
+        card.onCopy = { [weak self, weak card] in
+            guard let self, let card, self.currentCard === card,
+                  self.isShowingGenUI, self.cardToken == copyToken else { return }
+            self.genCopy()
+        }
+        let freshToken = cardToken
+        card.onFresh = { [weak self, weak card] in
+            guard let self, let card, self.currentCard === card,
+                  self.isShowingGenUI, self.cardToken == freshToken else { return }
+            self.genRunAgainFresh()
+        }
         if !isFixtureBuild {
             // P1-1: deliver the typed follow-up; do not drop it on the floor.
-            card.onFollowUp = { [weak self] text in self?.genFollowUp(with: text) }
+            let followToken = cardToken
+            card.onFollowUp = { [weak self, weak card] text in
+                guard let self, let card, self.currentCard === card,
+                      self.isShowingGenUI, self.cardToken == followToken else { return }
+                self.genFollowUp(with: text)
+            }
         }
         // VIS: Stop is the real cancel. Expand is the reader, not the island.
-        card.onStop = { [weak self] in self?.stopCurrentTask() }
+        card.onStop = { [weak self, weak card] in
+            guard let self, let card, self.currentCard === card,
+                  self.isShowingGenUI, self.cardToken == actionToken else { return }
+            self.stopCurrentTask()
+        }
         card.onExpand = { [weak self, weak card] in
             guard let self, let card else { return }
             let expand = !self.presVM.readerExpanded
@@ -2393,24 +3028,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         agentEventLog("DISMISS")
     }
 
-    @objc private func genPasteToFrontApp() {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(lastTaskSummary, forType: .string)
-        dismissCallout()
-        if let app = previousFrontApp, !app.isTerminated {
-            app.activate()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
-                self.postGlobalKey(kVK_ANSI_V, [.maskCommand])
-            }
-        }
-    }
-
     /// Fail-closed terminal presentation. Only an entry carrying this run's exact
     /// `[[RUN:<uuid>]]` tag may present. Unrelated, concurrent, cancelled or
     /// compacted history is never guessed into this run. User reopen remains available.
     private func tryPresentTerminalResultForActiveRun() -> Bool {
-        guard !activeRunID.isEmpty, let identity = activeIdentity else { return false }
+        guard !activeRunID.isEmpty, let identity = activeIdentity,
+              runGate.activeRunTag == identity.tag, runGate.isBusy,
+              runGate.mayHaveDispatched, [.agent, .web].contains(runGate.route) else { return false }
         guard let data = try? Data(contentsOf: agentTaskHistoryURL),
               let entries = try? JSONDecoder().decode([AgentTaskEntry].self, from: data) else {
             lastHistoryDecodeOK = false
@@ -2428,51 +3052,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         case .reject(let reason):
             agentEventLog("HISTORY reject \(reason) run=\(activeRunID)")
             return false
-        case .present(let entryID, let summary, let prompt):
-            lastTaskPrompt = prompt
-            let lower = summary.lowercased()
-            let looksCached = ["already", "earlier", "previous", "previously", "existing", "still open"].contains { lower.contains($0) }
-            let title = looksCached ? "SoloDive used prior result — pick an option:" : "SoloDive finished — choose next:"
+        case .present(let entryID, let summary, _):
+            // The upstream history schema supplies text and a producer tag,
+            // not an authoritative terminal-success receipt. Even a summary
+            // saying "done" may represent a partial result or failure.
+            let title = "Reported · outcome unverified"
             let presented = showGenUICard(
                 title: title,
                 summary: summary,
                 preflightRepeat: false,
-                source: .terminal(entryID: entryID, runID: activeRunID)
+                source: .terminal(entryID: entryID, runID: activeRunID),
+                verifiedContextSuccess: false
             )
             if presented {
+                _ = settleReportedSummary(tag: identity.tag, generation: uiGeneration)
+                stopThinkingState(doneLabel: "Outcome unverified — review Agent!", sticky: true)
                 lingeringWatchTimer?.invalidate()
                 lingeringWatchTimer = nil
             }
             return presented
         }
-    }
-
-    /// Provably isolated adapter for skydive-web: Bubble spawned exactly one process.
-    /// Present only if exactly one new summary appeared relative to run start.
-    /// Zero or 2+ new summaries fail closed.
-    private func tryPresentSpawnedWebResult() -> Bool {
-        guard !activeRunID.isEmpty, activeIdentity != nil else { return false }
-        guard let data = try? Data(contentsOf: agentTaskHistoryURL),
-              let entries = try? JSONDecoder().decode([AgentTaskEntry].self, from: data) else {
-            lastHistoryDecodeOK = false
-            return false
-        }
-        lastHistoryDecodeOK = true
-        let newSummaries = entries.filter {
-            !activeRunKnownIDs.contains($0.id)
-            && ($0.isSummary ?? false) == false
-            && !($0.summary ?? "").isEmpty
-        }
-        guard newSummaries.count == 1, let e = newSummaries.first, let summary = e.summary else {
-            agentEventLog("WEB ambiguous-new=\(newSummaries.count) run=\(activeRunID)")
-            return false
-        }
-        return showGenUICard(
-            title: "Agent! finished — choose next:",
-            summary: summary,
-            preflightRepeat: false,
-            source: .terminal(entryID: e.id, runID: activeRunID)
-        )
     }
 
     /// After the 60s thinking UI ends, keep watching for this run's terminal so a
@@ -2492,12 +3091,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: self.agentTaskHistoryURL.path),
                   let mod = attrs[.modificationDate] as? Date else { return }
             guard mod != lastMtime else { return }
-            let presented: Bool
-            if activeIsSpawnedWeb {
-                presented = self.tryPresentSpawnedWebResult()
-            } else {
-                presented = self.tryPresentTerminalResultForActiveRun()
-            }
+            guard self.runGate.route == .agent else { t.invalidate(); return }
+            let presented = self.tryPresentTerminalResultForActiveRun()
             if presented {
                 lastMtime = mod
                 t.invalidate()
@@ -2511,6 +3106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc private func genEditPrompt() {
+        guard conversationBoundary.matches(activeTaskProjectPin) else { return }
         input.stringValue = lastTaskPrompt
         expandIsland(focusInput: true)
     }
@@ -2525,10 +3121,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc private func genRunAgainFresh() {
+        let original = currentFreshRequest
         dismissCallout()
-        guard !lastTaskPrompt.isEmpty else { collapseIsland(); return }
-        let forced = "[FORCE FRESH RUN]: \(lastTaskPrompt). Answer the task directly. Do not search the filesystem. Do not open other apps."
-        submitText(forced, fromVoice: false)
+        conversation = nil
+        pendingCardFollowRequest = nil
+        followContextDelivery = nil
+        pendingFollowEnvelope = nil
+        guard let original, !original.isEmpty else {
+            islandLabel.stringValue = "Original request unavailable — type a new task"
+            expandIsland(focusInput: true)
+            return
+        }
+        // Fresh is a review affordance, not permission to repeat any
+        // previously side-effectful operation. The next explicit submit
+        // applies current route, target, consent and run admission.
+        localContextSlot.clearScope()
+        discordDraftOrigin = nil
+        discordOriginRunID = nil
+        activeConversationOrigin = nil
+        input.stringValue = original
+        expandIsland(focusInput: true)
+        islandLabel.stringValue = "Review original request, then submit"
     }
 
     @objc private func genFollowUp() {
@@ -2554,8 +3167,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
         dismissCallout()
         expandIsland(focusInput: true)
-        if !trimmed.isEmpty {
-            input.stringValue = trimmed
+        guard !trimmed.isEmpty else { pendingCardFollowRequest = nil; return }
+        // Capture intent only. Never freeze an envelope before the actual
+        // edited/submitted text and target are revalidated at submit.
+        pendingCardFollowRequest = trimmed
+        input.stringValue = trimmed
+        if let route = ContextStore.continuationRoute(prior: conversation?.route,
+               textOnlyMode: taskRouteMode == .textOnly),
+           ContextStore.prepareFollow(pair: conversation, request: trimmed,
+               activeRunID: activeRunID, project: conversationBoundary.pin, route: route,
+               currentScope: observeConversationScope(route: route), explicitCard: true) != nil {
+            islandLabel.stringValue = "Follow-up includes prior text"
+        } else {
+            islandLabel.stringValue = "Context unavailable — type a standalone task"
         }
     }
 
@@ -2579,12 +3203,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             collapseIsland()
             return
         }
+        let draft = lastTaskSummary
+        guard !draft.isEmpty else {
+            islandLabel.stringValue = "No draft to copy"
+            dismissCallout()
+            collapseIsland()
+            return
+        }
+        // Copy is always clipboard-only, even when an old Discord target
+        // exists. No AX prefill and no automatic paste.
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.setString(lastTaskSummary, forType: .string)
-        islandLabel.stringValue = "Copied ✓"
+        let copied = pb.setString(draft, forType: .string)
+        islandLabel.stringValue = copied ? "Copied ✓" : "Copy failed"
         dismissCallout()
         collapseIsland()
+    }
+
+    /// Explicit button-only prefill. Reject stale card/run/held state before
+    /// even observing Discord. Failure stays on the card with Copy available;
+    /// neither clipboard nor another application is changed as fallback.
+    private func genInsertDiscord(
+        _ bound: DiscordInsert.BoundDraft<AXDiscordDraftTransport.Handle>,
+        card: CompletionCardView
+    ) {
+        guard currentCard === card, isShowingGenUI,
+              cardToken == bound.cardToken, card.cardToken == bound.cardToken else { return }
+        guard !isFixtureBuild, !agentHeld, !explicitTakeover.pausedByUser, !safetyStopLatched(),
+              taskRouteMode != .textOnly, !manualSubmit.flagged, !isThinkingActive,
+              discordOriginRunID == activeRunID,
+              conversationBoundary.matches(activeTaskProjectPin),
+              conversationBoundary.matches(activeConversationOrigin?.projectPin),
+              let liveOrigin = discordDraftOrigin,
+              liveOrigin.runID == bound.origin.runID,
+              liveOrigin.snapshot.matchesOrigin(bound.origin.snapshot) else {
+            card.setDiscordInsertStatus("Insert unavailable — Copy only")
+            card.onInsertDiscord = nil
+            card.apply(presVM)
+            return
+        }
+        guard runGate.canSubmit(), let lease=runGate.sharedExecutionGate.acquire(.bubbleDraft) else {
+            card.setDiscordInsertStatus(runGate.sharedExecutionGate.snapshot.blockMessage
+                ?? "Prior owned execution unresolved — use Copy")
+            card.apply(presVM)
+            return
+        }
+        guard runGate.sharedExecutionGate.markAttempt(lease) else {
+            _=runGate.sharedExecutionGate.finishWithoutAttempt(lease)
+            card.setDiscordInsertStatus("Owned insertion unavailable — use Copy")
+            card.apply(presVM)
+            return
+        }
+        let result = DiscordInsert.insert(bound: bound, activeRunID: activeRunID,
+                                         cardToken: cardToken, using: discordDraftTransport)
+        if case .axFailed = result {
+            _=runGate.sharedExecutionGate.markUnresolved(lease)
+            let original=bound.origin.snapshot
+            // Preserve only identity handles; not previous composer contents.
+            let target=DiscordInsert.Snapshot(identity:original.identity,window:original.window,
+                document:original.document,accountProof:original.accountProof,composer:original.composer,
+                value:"",composerFocused:false)
+            let digest=SHA256.hash(data:Data(bound.draft.utf8)).map{String(format:"%02x",$0)}.joined()
+            discordUnresolved=(lease,target,digest)
+        } else {
+            _=runGate.sharedExecutionGate.finishVerifiedTerminal(lease)
+        }
+        switch result {
+        case .inserted, .alreadyPresent:
+            card.setDiscordInsertStatus("Draft ready — review in Discord")
+        case .existingDraftPreserved:
+            card.setDiscordInsertStatus("Existing draft preserved — use Copy")
+        case .staleTarget, .notDiscord:
+            card.setDiscordInsertStatus("Target changed — use Copy")
+        case .noUniqueField:
+            card.setDiscordInsertStatus("Composer not verified — use Copy")
+        case .axFailed:
+            card.setDiscordInsertStatus("Unconfirmed — review original composer via Resume; no retry")
+        }
+        // No replay after success, refusal, or uncertain side effect. Copy
+        // remains a separate explicit action. A new task must bind fresh proof.
+        card.onInsertDiscord = nil
+        card.apply(presVM)
     }
 
     private func collapseIsland() {
@@ -2665,11 +3364,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     // Echo-suppressed TTS: pauses mic while speaking, re-arms after if continuousLoop is ON.
     private func speak(_ text: String, rearm: Bool = false) {
-        rearmAfterTTS = rearm && cfg.liveVoice && cfg.continuousLoop
+        rearmAfterTTS = rearm && cfg.liveVoice && cfg.continuousLoop && !explicitTakeover.pausedByUser
         guard cfg.speakReplies else {
             if rearmAfterTTS {
                 rearmAfterTTS = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { self.startListeningIfAllowed() }
+                let gen = uiGeneration
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+                    guard self.uiGeneration == gen else { return }
+                    self.startListeningIfAllowed()
+                }
             }
             return
         }
@@ -2681,13 +3384,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         guard rearmAfterTTS else { return }
         rearmAfterTTS = false
+        let gen = uiGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard self.uiGeneration == gen else { return }
             self.startListeningIfAllowed()
         }
     }
 
     private func startListeningIfAllowed() {
-        guard !isListening else { return }
+        guard !isListening, runGate.canSubmit(), !agentHeld, !explicitTakeover.pausedByUser else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized &&
            SFSpeechRecognizer.authorizationStatus() == .authorized {
             startListening()
@@ -2695,17 +3400,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc func toggleVoice() {
-        if agentHeld || isFixtureBuild { return }
+        if agentHeld || isFixtureBuild || explicitTakeover.pausedByUser { return }
         if isListening {
             rearmAfterTTS = false
             stopListening()
             return
         }
+        guard runGate.canSubmit() else {
+            if let tag = runGate.activeRunTag { runGate.noteUnavailableControl(.voiceSteering, tag: tag) }
+            islandLabel?.stringValue = "Live voice steering unavailable — Stop or wait"
+            return
+        }
+        let micGeneration = uiGeneration
         SFSpeechRecognizer.requestAuthorization { auth in
             DispatchQueue.main.async {
+                guard !self.agentHeld, !self.explicitTakeover.pausedByUser, self.uiGeneration == micGeneration,
+                      self.runGate.canSubmit() else { return }
                 guard auth == .authorized else { self.flashBorder(.systemRed); return }
                 AVCaptureDevice.requestAccess(for: .audio) { granted in
                     DispatchQueue.main.async {
+                        guard !self.agentHeld, !self.explicitTakeover.pausedByUser, self.uiGeneration == micGeneration,
+                              self.runGate.canSubmit() else { return }
                         guard granted else { self.flashBorder(.systemRed); return }
                         self.panel.makeKeyAndOrderFront(nil)
                         self.startListening()
@@ -2716,10 +3431,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     private func startListening() {
-        if agentHeld {
+        if agentHeld || explicitTakeover.pausedByUser {
             agentEventLog("HELD suppress mic")
             return
         }
+        guard runGate.canSubmit() else { return }
         stopListening()
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
             flashBorder(.systemOrange)
@@ -2752,16 +3468,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
         isListening = true
         updateOrbUI(listening: true)
+        let voiceGeneration = uiGeneration
         recognitionTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
             if let result {
                 let raw = result.bestTranscription.formattedString
                 DispatchQueue.main.async {
-                    if isSpokenStop(raw) {
-                        self.rearmAfterTTS = false
-                        self.input.stringValue = ""
-                        self.stopListening()
-                        self.flashBorder(.systemOrange)
+                    guard !self.explicitTakeover.pausedByUser, self.isListening,
+                          self.uiGeneration == voiceGeneration, self.recognitionRequest === req else { return }
+                    if isSpokenStop(raw) || Self.explicitOwnedStopRequest(raw) {
+                        self.handleExplicitStop(raw)
                         return
                     }
                     let text = cleanTranscript(raw)
@@ -2775,7 +3491,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 }
             }
             if error != nil || (result?.isFinal ?? false) {
-                self.stopListening()
+                DispatchQueue.main.async {
+                    guard self.uiGeneration == voiceGeneration, self.recognitionRequest === req else { return }
+                    self.stopListening()
+                }
             }
         }
     }
@@ -2797,105 +3516,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
     }
 
-    private func tryLocalCommand(_ text: String, fromVoice: Bool) -> Bool {
-        guard cfg.localCommands else { return false }
-        let q = text.lowercased().trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
-        if q.hasPrefix("open ") {
-            let appName = String(q.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if appName.contains("..") || appName.contains("/") || appName == "__proto__" { return false }
-            if let path = resolveLocalApp(appName) {
-                if agentHeld {
-            agentLaunchCount += 1
-            agentEventLog("HELD suppress openApplication local")
-        } else {
-            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-        }
-                speak("Opening \(appName)", rearm: fromVoice)
-                return true
-            }
-        }
-        if q == "screenshot" || q == "copy screenshot" {
-            if agentHeld {
-                agentEventLog("HELD suppress screenshot")
-                return true
-            }
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-            proc.arguments = ["-c", "-x"]
-            try? proc.run()
-            speak("Screenshot copied", rearm: fromVoice)
-            return true
-        }
-        if q == "mute" || q == "mute audio" {
-            runAppleScript("set volume with output muted")
-            speak("Muted", rearm: fromVoice)
-            return true
-        }
-        if q == "volume up" {
-            runAppleScript("set volume output volume ((output volume of (get volume settings)) + 15)")
-            return true
-        }
-        if q == "volume down" {
-            runAppleScript("set volume output volume ((output volume of (get volume settings)) - 15)")
-            return true
-        }
-        if q == "scroll down" { postScroll(dy: -5); return true }
-        if q == "scroll up" { postScroll(dy: 5); return true }
-        if q == "new tab" { postGlobalKey(kVK_ANSI_T, [.maskCommand]); return true }
-        if q == "close tab" { postGlobalKey(kVK_ANSI_W, [.maskCommand]); return true }
-        if q == "undo" { postGlobalKey(kVK_ANSI_Z, [.maskCommand]); return true }
-        if q == "copy" { postGlobalKey(kVK_ANSI_C, [.maskCommand]); return true }
-        if q == "paste" { postGlobalKey(kVK_ANSI_V, [.maskCommand]); return true }
-        return false
+    /// User-reviewed local-only launch; never routed into Agent!, MCP, a
+    /// subprocess, or a provider. The actual flow is injectable and tested
+    /// without opening any app. Retain the executor until completion.
+    @MainActor private lazy var localOpenFlow = LocalOpenFlow(
+        catalog: LocalOpenCatalog.candidates(named:),
+        executor: NativeLaunchExecutor(probe: NativeWorkspaceProbe(),
+                                       held: { [weak self] in
+                                           guard let self else { return true }
+                                           return self.agentHeld || self.explicitTakeover.pausedByUser
+                                       }),
+        held: { [weak self] in
+            guard let self else { return true }
+            return self.agentHeld || self.explicitTakeover.pausedByUser
+        })
+
+    @MainActor private func reviewNativeOpen(_ candidate: LocalOpenCandidate) -> Bool {
+        guard !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild, !isSystemCriticalFrontmost(),
+              let id = candidate.bundleID else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Open \(candidate.name) in background?"
+        alert.informativeText = "Exact app: \(candidate.path)\nBundle: \(id)\n\nThe app may restore its own previous sessions on startup. SoloDive will not activate it or send keyboard or mouse input."
+        alert.addButton(withTitle: "Cancel")
+        let open = alert.addButton(withTitle: "Open in Background")
+        // Return defaults to Cancel. An explicit review click is required
+        // for this exact candidate, not an old history or model instruction.
+        alert.buttons.first?.keyEquivalent = "\r"
+        open.keyEquivalent = ""
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
-    private func runAppleScript(_ src: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", src]
-        try? p.run()
-    }
-
-    private func resolveLocalApp(_ name: String) -> String? {
-        let norm = { (v: String) in v.lowercased().filter { $0.isLetter || $0.isNumber } }
-        let qNorm = norm(name)
-        guard !qNorm.isEmpty else { return nil }
-        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities"] {
-            guard let items = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
-            for item in items where item.hasSuffix(".app") {
-                if norm(String(item.dropLast(4))) == qNorm { return "\(dir)/\(item)" }
-            }
-        }
-        return nil
-    }
-
-    private func postScroll(dy: Int32) {
-        agentScrollCount += 1
-        if agentHeld {
-            agentEventLog("HELD suppress scroll")
+    @MainActor private func submitNativeOpen(_ intent: LocalOpenIntent, request: String) {
+        guard taskRouteMode != .textOnly, !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild,
+              !isSystemCriticalFrontmost(), !safetyStopLatched() else { return }
+        guard runGate.canSubmit() else {
+            islandLabel.stringValue = "Prior run unresolved — no app opened"
             return
         }
-        guard AXIsProcessTrusted(),
-              let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: dy, wheel2: 0, wheel3: 0) else { return }
-        ev.post(tap: .cghidEventTap)
-    }
-
-    private func postGlobalKey(_ code: Int, _ flags: CGEventFlags) {
-        agentGlobalKeyCount += 1
-        if agentHeld {
-            agentEventLog("HELD suppress globalKey")
+        guard cfg.localCommands else {
+            islandLabel.stringValue = "Local app commands are disabled"
             return
         }
-        guard AXIsProcessTrusted() else { return }
-        if isSystemCriticalFrontmost() {
-            agentEventLog("FOCUS-GUARD reject postGlobalKey")
+        let localOpenProjectPin = conversationBoundary.pin
+        manualSubmit.clear()
+        lastTaskPrompt = request
+        conversation = nil
+        previousFrontApp = nil
+        dismissCallout()
+        input.stringValue = ""
+        startThinkingState(localLaunch: true)
+        activeTaskProjectPin = localOpenProjectPin
+        collapseIsland()
+        let gen = uiGeneration
+        guard let identity = activeIdentity, identity.runID == activeRunID,
+              runGate.beginSubmitting(runTag: identity.tag) else {
+            stopThinkingState(doneLabel: "Local open unavailable", sticky: true)
+            input.stringValue = request
             return
         }
-        let src = CGEventSource(stateID: .hidSystemState)
-        guard let d = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: true),
-              let u = CGEvent(keyboardEventSource: src, virtualKey: CGKeyCode(code), keyDown: false) else { return }
-        d.flags = flags; u.flags = flags
-        d.post(tap: .cghidEventTap); u.post(tap: .cghidEventTap)
+        beginHistoryCapture(identity: identity, targetBundleID: nil)
+        let tag = identity.tag
+        let accepted = localOpenFlow.submit(intent: intent, gate: runGate, tag: tag,
+            stillCurrent: { [weak self] in
+                guard let self else { return false }
+                return self.uiGeneration == gen && self.activeIdentity?.tag == tag &&
+                    self.conversationBoundary.matches(localOpenProjectPin) &&
+                    !self.explicitTakeover.pausedByUser && !self.isSystemCriticalFrontmost() &&
+                    !self.safetyStopLatched()
+            }, review: { [weak self] candidate in
+                self?.reviewNativeOpen(candidate) ?? false
+            }, completion: { [weak self] outcome in
+                guard let self, self.runGate.activeRunTag == tag,
+                      self.uiGeneration == gen else { return }
+                if outcome == .refused(.noConsent) && !self.runGate.mayHaveDispatched {
+                    self.runGate.markCancelRequested()
+                    guard self.settleHistoryCancellation(tag: tag, confirmed: true) else { return }
+                    if self.conversationBoundary.matches(localOpenProjectPin) { self.input.stringValue = request }
+                    self.stopThinkingState(doneLabel: self.conversationBoundary.matches(localOpenProjectPin)
+                        ? outcome.label : "Previous-scope local task returned", sticky: true)
+                    return
+                }
+                guard self.settleRun(tag: tag, generation: gen, success: outcome.successful,
+                                     reason: outcome.label, uncertain: outcome.uncertain) else { return }
+                let sameProject = self.conversationBoundary.matches(localOpenProjectPin)
+                if !outcome.successful && sameProject { self.input.stringValue = request }
+                self.stopThinkingState(doneLabel: sameProject ? outcome.label : "Previous-scope local task returned",
+                                       sticky: !outcome.successful)
+                self.scheduleHideCornerHUD(delay: 2.0)
+            })
+        if !accepted, runGate.activeRunTag == tag, uiGeneration == gen,
+           !runGate.mayHaveDispatched {
+            deliveryBlocked("Local open no longer authorized — nothing opened", gen: gen)
+        }
     }
 
     private func buildStatusItem() {
@@ -2906,6 +3618,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         statusItem.button?.toolTip = "SoloDive — Built on Agent! Framework (⌥Space · ⌥M voice)"
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "Show Bubble  (⌥Space)", action: #selector(showBubble), keyEquivalent: ""))
+        let takeoverItem = NSMenuItem(title: "Take Over — stop SoloDive work", action: #selector(takeOverTask), keyEquivalent: "")
+        takeoverItem.state = explicitTakeover.pausedByUser ? .on : .off
+        takeoverMenuItem = takeoverItem
+        menu.addItem(takeoverItem)
+        menu.addItem(NSMenuItem(title: "Resume for New Task / Review Pending Open…", action: #selector(resumeForNewTask), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Teach: Select Focused Field…", action: #selector(selectNativeTeachField), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Teach: Show Reviewed Outline", action: #selector(showNativeTeachOutline), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Teach: Clear", action: #selector(clearNativeTeach), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Toggle Voice  (⌥M)", action: #selector(toggleVoice), keyEquivalent: ""))
         liveVoiceItem = NSMenuItem(title: "Live Voice Mode (auto-send)", action: #selector(toggleLiveVoice), keyEquivalent: "")
         liveVoiceItem.state = cfg.liveVoice ? .on : .off
@@ -2913,14 +3633,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         loopItem = NSMenuItem(title: "Continuous Hands-Free Loop", action: #selector(toggleLoop), keyEquivalent: "")
         loopItem.state = cfg.continuousLoop ? .on : .off
         menu.addItem(loopItem)
-        autoSubmitItem = NSMenuItem(title: "Auto-Submit (Cmd+V + Enter)", action: #selector(toggleAutoSubmit), keyEquivalent: "")
+        autoSubmitItem = NSMenuItem(title: "Auto-Submit to Agent!", action: #selector(toggleAutoSubmit), keyEquivalent: "")
         autoSubmitItem.state = cfg.autoSubmit ? .on : .off
         menu.addItem(autoSubmitItem)
-        textOnlyItem = NSMenuItem(title: "Text-only (offline providers)", action: #selector(toggleTextOnly), keyEquivalent: "")
+        textOnlyItem = NSMenuItem(title: "Text-only (ask before AI providers)", action: #selector(toggleTextOnly), keyEquivalent: "")
         textOnlyItem.state = taskRouteMode == .textOnly ? .on : .off
         menu.addItem(textOnlyItem)
+        menu.addItem(NSMenuItem(title: "Selected Context… (text-only)", action: #selector(openLocalContextPicker), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Task History…", action: #selector(openTaskHistory), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Task Timeline…", action: #selector(openTaskTimeline), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Memory Manager…", action: #selector(openMemoryManager), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "MCP Manager…", action: #selector(openMCPManager), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Workflow Recipes…", action: #selector(openWorkflowRecipes), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Settings (Z.ai / Agnes / Ollama)...", action: #selector(openSettings), keyEquivalent: ","))
-        menu.addItem(NSMenuItem(title: "Providers & Swarm (analyze-only)...", action: #selector(openProviderSettings), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Providers & Advisory Comparison...", action: #selector(openProviderSettings), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Copy draft (paste into Agent!)", action: #selector(copyManualDraft), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Magic Setup Wizard...", action: #selector(openMagicWizard), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Check Accessibility...", action: #selector(checkAccessibilityManual), keyEquivalent: ""))
@@ -2950,27 +3676,316 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     /// Off by default. ON routes submit to the offline text-only router
     /// (no Agent! launch, no AX, no live network). OFF is the existing Agent! path.
+    @MainActor @objc func openLocalContextPicker() {
+        invalidateTeachPresentation("Context selection — teach cleared.")
+        guard !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild, runGate.canSubmit() else { return }
+        guard taskRouteMode == .textOnly else {
+            islandLabel.stringValue = "Select Text-only mode first"
+            return
+        }
+        if let localContextWindow {
+            localContextWindow.showWindow(nil)
+            return
+        }
+        let scopeID = localContextSlot.beginSelection()
+        let controller = LocalContextPickerWindowController(scopeID: scopeID, held: { [weak self] in
+            self.map { $0.agentHeld || $0.explicitTakeover.pausedByUser } ?? true
+        }, onStage: { [weak self] draft in
+            guard let self, !self.agentHeld, !self.explicitTakeover.pausedByUser, self.taskRouteMode == .textOnly, self.runGate.canSubmit() else { return }
+            self.islandLabel.stringValue = self.localContextSlot.stage(draft)
+                ? "Context ready · next text-only task" : "Context expired — select again"
+        }, onClose: { [weak self] in self?.localContextWindow = nil })
+        localContextWindow = controller
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(nil)
+    }
+
+    // No competing run or pending user context. Unknown external upstream
+    // activity is not a safe target for teaching. The shared executor lane
+    // can additionally pin its global can-begin predicate here.
+    private func teachUnavailable() -> Bool {
+        if agentHeld || explicitTakeover.pausedByUser || isFixtureBuild || !runGate.canSubmit() || isSystemCriticalFrontmost() ||
+            localContextSlot.hasPendingSelection() || localContextWindow != nil ||
+            pendingCardFollowRequest != nil || followContextDelivery != nil || pendingFollowEnvelope != nil ||
+            !(input?.stringValue.isEmpty ?? true) || !(currentCard?.followUp.stringValue.isEmpty ?? true) { return true }
+        let upstream = freshUpstreamAvailability()
+        return upstream != .notRunning && upstream != .idle
+    }
+
+    @MainActor private func teachHost() -> NativeTeachHost {
+        if let nativeTeachHost { return nativeTeachHost }
+        let held:()->Bool = { [weak self] in
+            guard let self else { return true }
+            return self.teachUnavailable()
+        }
+        let generation:()->UInt64 = {[weak self] in UInt64(bitPattern:Int64(self?.uiGeneration ?? -1))}
+        let probe=NativeTeachProofProvider(workspace:NativeWorkspaceProbe(),held:held,generation:generation)
+        let host=NativeTeachHost(probe:probe,surface:AppKitTeachOutlineSurface(),held:held)
+        nativeTeachHost=host
+        return host
+    }
+
+    @MainActor @objc func selectNativeTeachField() {
+        guard !teachUnavailable() else {
+            invalidateTeachPresentation("Prior task or context unresolved — teach unavailable.")
+            islandLabel?.stringValue="Teach unavailable — finish task or clear pending context"
+            return
+        }
+        teachReviewWindow?.close()
+        let host=teachHost(),proof=host.selectFocused()
+        let controller=TeachReviewWindowController(proof:proof,status:host.message,approve:{[weak host] id,instruction in
+            host?.approve(selectionID:id,instruction:instruction,userConfirmed:true) ?? false
+        },onClose:{[weak self,weak host] in
+            if host?.session.reviewed == nil { host?.clearAll(reason:"Review closed.") }
+            self?.teachReviewWindow=nil
+        })
+        teachReviewWindow=controller
+        controller.showWindow(nil) // explicit user-opened own review only; no activation of target
+    }
+
+    @MainActor @objc func showNativeTeachOutline() {
+        guard !teachUnavailable() else {
+            invalidateTeachPresentation("Prior task or context unresolved — teach unavailable.")
+            islandLabel?.stringValue="Teach unavailable — finish task or clear pending context"
+            return
+        }
+        let host=teachHost()
+        _=host.showReviewed()
+        islandLabel?.stringValue=host.message
+    }
+
+    @MainActor @objc func clearNativeTeach() {
+        nativeTeachHost?.clearAll()
+        teachReviewWindow?.close()
+    }
+
+    private func invalidateTeachPresentation(_ reason:String) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { nativeTeachHost?.clearAll(reason:reason) }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.nativeTeachHost?.clearAll(reason:reason) }
+        }
+    }
+
     @objc func toggleTextOnly() {
+        invalidateTeachPresentation("Mode changed — teach cleared.")
         taskRouteMode = taskRouteMode == .textOnly ? .agent : .textOnly
+        // Mode change is a new conversation scope, never implicit cross-route consent.
+        conversationBoundary.invalidate()
+        invalidateConversationScopeState()
         TaskRouteStore.save(taskRouteMode)
         RouteWire.optInSave(taskRouteMode == .textOnly)
         textOnlyItem.state = taskRouteMode == .textOnly ? .on : .off
+        if input != nil { updateReadinessGateUI() }
         agentEventLog("TASKROUTE mode=\(taskRouteMode.rawValue)")
     }
 
     @objc func openSettings() {
         if agentHeld || isFixtureBuild { return }
         if settingsWC == nil {
-            settingsWC = SettingsWindowController(config: cfg) { [weak self] updated in
-                guard let self else { return }
-                self.cfg = updated
-                self.liveVoiceItem.state = updated.liveVoice ? .on : .off
-                self.loopItem.state = updated.continuousLoop ? .on : .off
-            }
+            settingsWC = SettingsWindowController(
+                config: cfg,
+                onSave: { [weak self] updated in
+                    guard let self else { return }
+                    self.cfg = updated
+                    self.liveVoiceItem.state = updated.liveVoice ? .on : .off
+                    self.loopItem.state = updated.continuousLoop ? .on : .off
+                },
+                // Existing Providers window. No second provider window from Settings.
+                openProviders: { [weak self] in self?.openProviderSettings() },
+                providerStore: providerStoreForSettings(),
+                openMemory: { [weak self] in self?.openMemoryManager() },
+                openMCP: { [weak self] in self?.openMCPManager() }
+            )
         }
         NSApp.activate(ignoringOtherApps: true)
         settingsWC?.showWindow(nil)
         settingsWC?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    /// The history ledger is populated only after RunGate accepts this exact new run.
+    /// Opening/reopening a result view is never an outcome or a history write.
+    private func beginHistoryCapture(identity: RunIdentity, targetBundleID: String?) {
+        guard runGate.activeRunTag == identity.tag, runGate.isBusy else { return }
+        // A newly accepted run can supersede a previous unresolved capture only
+        // as uncertain. Never infer its success/cancellation from a new run.
+        if let old = historyCapture, old.tag != identity.tag {
+            closeHistoryCapture(tag: old.tag, status: .uncertain)
+        }
+        guard let scope = localHistoryScope, localHistory.enabled(scope),
+              let id = UUID(uuidString: identity.runID),
+              historyCapture == nil else { return }
+        do {
+            try localHistory.begin(id: id, scope: scope, targetBundleID: targetBundleID)
+            historyCapture = (id, identity.tag, scope)
+        } catch { agentEventLog("LOCAL_HISTORY capture unavailable") }
+    }
+
+    private func closeHistoryCapture(tag: String, status: HistoryStatus) {
+        guard let capture = historyCapture, tag == capture.tag else { return }
+        historyCapture = nil
+        do { try localHistory.finish(id: capture.id, scope: capture.scope, status: status) }
+        catch { agentEventLog("LOCAL_HISTORY update unavailable") }
+    }
+
+    /// Explicit, nonactivating session receipt view. No background AX/provider
+    /// reads and no new executor. Stop reuses the existing exact-run gate.
+    @MainActor @objc private func openTaskTimeline() {
+        guard !agentHeld, !isFixtureBuild else { return }
+        if runTimelineWC == nil {
+            runTimelineWC = RunReceiptTimelineWindowController(
+                read: { [weak self] in
+                    self?.runGate.timelineSnapshot()
+                        ?? RunTimelineSnapshot(records: [], currentID: nil, omittedRuns: 0,
+                                               canRequestStop: false, canPrepareNewTask: false)
+                },
+                requestStop: { [weak self] id in
+                    guard let self, !self.agentHeld, self.runGate.canStopTimelineRun(id) else { return }
+                    self.stopCurrentTask()
+                },
+                prepareNewInput: { [weak self] in self?.prepareNewTaskFromTimeline() })
+        }
+        runTimelineWC?.showTimeline()
+    }
+
+    @MainActor private func prepareNewTaskFromTimeline() {
+        // No replay, no history import, no implicit context or dispatch. The
+        // user must review/type and explicitly submit a fresh request.
+        guard !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild, runGate.canSubmit(), input != nil else { return }
+        let visible = input.stringValue
+        let unsubmittedCardText = currentCard?.followUp.stringValue ?? ""
+        let preserved = visible.isEmpty ? unsubmittedCardText : visible
+        // Explicit new input must not carry staged attachments from another task.
+        localContextSlot.clearScope()
+        conversation = nil
+        activeConversationOrigin = nil
+        pendingCardFollowRequest = nil
+        followContextDelivery = nil
+        pendingFollowEnvelope = nil
+        currentFreshRequest = nil
+        discordDraftOrigin = nil
+        discordOriginRunID = nil
+        dismissCallout()
+        input.stringValue = preserved
+        runTimelineWC?.window?.close()
+        showBubble()
+        if preserved.isEmpty {
+            islandLabel.stringValue = "New request — type and submit"
+        } else {
+            islandLabel.stringValue = "Existing text preserved — review before submit"
+        }
+    }
+
+    private func invalidateConversationScopeState() {
+        scopedRecentPrompts.removeAll()
+        historyIndex = -1
+        conversation = nil
+        activeConversationOrigin = nil
+        if let old = pendingCardFollowRequest, input?.stringValue == old {
+            input?.stringValue = ""
+        }
+        pendingCardFollowRequest = nil
+        followContextDelivery = nil
+        pendingFollowEnvelope = nil
+        currentFreshRequest = nil
+        discordDraftOrigin = nil
+        discordOriginRunID = nil
+        currentCard?.followUp.stringValue = ""
+        currentCard?.onInsertDiscord = nil
+        currentCard?.onCopy = nil
+        currentCard?.onFresh = nil
+        currentCard?.onFollowUp = nil
+        // Retain active run metadata, not old card's copy/automatic reuse data.
+        lastTaskSummary = ""
+        manualSubmit.clear()
+        // Staged and still-open context selectors cannot reattach old data.
+        localContextSlot.clearScope()
+        // Use the controller's explicit close path; it discards the staged
+        // selection and closes its native window, never an unrelated app.
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { localContextWindow?.close() }
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.localContextWindow?.close() }
+        }
+        // activeTaskProjectPin intentionally remains the original pin until
+        // abandonment/settlement so delayed delivery cannot become standalone.
+    }
+
+    private func selectConversationHistoryScope(_ scope: HistoryMemoryScope?) {
+        if conversationBoundary.select(scope?.learningProject) {
+            invalidateTeachPresentation("Project/session changed — teach cleared.")
+            invalidateConversationScopeState()
+        }
+        localHistoryScope = scope
+    }
+
+    @objc private func openTaskHistory() { openHistoryMemory(.history) }
+    @objc private func openMemoryManager() { openHistoryMemory(.memory) }
+    private func openHistoryMemory(_ mode: HistoryMemoryWindowController.Mode) {
+        guard !agentHeld, !isFixtureBuild else { return }
+        if historyMemoryWC == nil {
+            historyMemoryWC = HistoryMemoryWindowController(history: localHistory,
+                learningDirectory: agentTestDir().appendingPathComponent(
+                    "Library/Application Support/SoloDive/LocalMemory", isDirectory: true),
+                onSelection: { [weak self] scope in
+                    guard let self else { return }
+                    if let scope, scope != self.localHistoryScope {
+                        // Any records left active from a previous session are uncertain, not replayed.
+                        if self.historyCapture == nil {
+                            try? self.localHistory.reconcileInterrupted(scope: scope)
+                        }
+                    }
+                    self.selectConversationHistoryScope(scope)
+                })
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        historyMemoryWC?.open(mode, scope: localHistoryScope)
+    }
+
+    private var workflowRecipeWC: WorkflowRecipeWindowController?
+    @MainActor @objc private func openWorkflowRecipes() {
+        guard !agentHeld, !isFixtureBuild, runGate.canSubmit() else { return }
+        if workflowRecipeWC == nil {
+            // This user-opened manager reads a single explicitly chosen project.
+            // No task is executed, no history or credential is read implicitly.
+            let directory = agentTestDir().appendingPathComponent(".solodive-workflow-recipes", isDirectory: true)
+            workflowRecipeWC = WorkflowRecipeWindowController(directory: directory)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        workflowRecipeWC?.showWindow(nil)
+        workflowRecipeWC?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    private var mcpManagerWC: MCPManagerWindowController?
+    @objc private func openMCPManager() {
+        guard !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild else { return }
+        if mcpManagerWC == nil {
+            // Explicit user visit only; never import another app's MCP profiles.
+            // Construction reads this dedicated local file, not Keychain.
+            let directory = agentTestDir().appendingPathComponent(
+                "Library/Application Support/SoloDive/MCP", isDirectory: true)
+            let editor = MCPConfigurationEditor(store: MCPManagerStore(directory: directory),
+                                               vault: MCPKeychainVault())
+            mcpManagerWC = MCPManagerWindowController(editor: editor, executionGate:runGate.sharedExecutionGate,
+                canAuthorizeExecution:{[weak self] in
+                    guard let self else {return false}
+                    return !self.agentHeld && !self.explicitTakeover.pausedByUser && !isFixtureBuild
+                })
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        mcpManagerWC?.showManager()
+    }
+
+    /// One settings-side ProviderStore so the compact pane and the existing
+    /// ProviderSettingsWindowController see the same profiles and keys.
+    /// KeychainStore is the settings path (RouteWire still never builds one).
+    private var settingsProviderStore: ProviderStore?
+
+    func providerStoreForSettings() -> ProviderStore {
+        if let s = settingsProviderStore { return s }
+        let s = ProviderStore(secrets: KeychainStore())
+        settingsProviderStore = s
+        return s
     }
 
     private var providerWC: ProviderSettingsWindowController?
@@ -2978,8 +3993,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     @objc func openProviderSettings() {
         if agentHeld || isFixtureBuild { return }
         if providerWC == nil {
-            let store = ProviderStore(secrets: KeychainStore())
-            providerWC = ProviderSettingsWindowController(store: store, agentSnap: AgentRuntimeAdapter.snapshot())
+            providerWC = ProviderSettingsWindowController(
+                store: providerStoreForSettings(),
+                agentSnap: AgentRuntimeAdapter.snapshot()
+            )
         }
         NSApp.activate(ignoringOtherApps: true)
         providerWC?.showWindow(nil)
@@ -3032,36 +4049,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         expandIsland(focusInput: true)
     }
 
-    private func findAgentURL() -> URL? {
-        for path in ["/Applications/Agent!.app", "/Applications/Agent S.app"] {
-            if FileManager.default.fileExists(atPath: path) { return URL(fileURLWithPath: path) }
+    @MainActor @objc func openAgent() {
+        guard !agentHeld, !isFixtureBuild else { return }
+        let plan = CompanionLaunchPolicy.decide(
+            expectedID: CompanionLaunchPolicy.agentID, paths: CompanionLaunchPolicy.agentPaths,
+            running: CompanionLaunchPolicy.observedRunning(), held: agentHeld,
+            intent: .explicitOpen, bundleIDAt: CompanionLaunchPolicy.bundleID(at:))
+        switch plan {
+        case .reuse(let pid, let activates):
+            guard activates, CompanionLaunchPolicy.verifiedRunning(
+                expectedID: CompanionLaunchPolicy.agentID, pid: pid,
+                running: CompanionLaunchPolicy.observedRunning(), held: agentHeld),
+                let app = NSRunningApplication(processIdentifier: pid) else { return }
+            if app.isHidden { app.unhide() }
+            app.activate()
+        case .launch(let url, let activates):
+            guard CompanionLaunchPolicy.confirmColdAgentOpen(),
+                  CompanionLaunchPolicy.decide(expectedID: CompanionLaunchPolicy.agentID,
+                    paths: CompanionLaunchPolicy.agentPaths, running: CompanionLaunchPolicy.observedRunning(),
+                    held: agentHeld, intent: .explicitOpen,
+                    bundleIDAt: CompanionLaunchPolicy.bundleID(at:)) == plan else { return }
+            NSWorkspace.shared.openApplication(at: url,
+                configuration: CompanionLaunchPolicy.configuration(activates: activates),
+                completionHandler: nil)
+        case .blocked(let why):
+            agentEventLog("OPEN AGENT blocked \(why)")
         }
-        return nil
-    }
-
-    @objc func openAgent() {
-        if agentHeld || isFixtureBuild { return }
-        guard let url = findAgentURL() else { return }
-        if agentHeld {
-            agentLaunchCount += 1
-            agentEventLog("HELD suppress openAgent")
-        } else {
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-        }
-    }
-
-    @discardableResult
-    private func postKey(pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags = []) -> Bool {
-        if agentHeld {
-            agentEventLog("HELD suppress postKey")
-            return true
-        }
-        let src = CGEventSource(stateID: .privateState)
-        guard let down = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
-              let up = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false) else { return false }
-        down.flags = flags; up.flags = flags
-        down.postToPid(pid); up.postToPid(pid)
-        return true
     }
 
     @objc func quitApp() {
@@ -3082,16 +4095,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             return true
         }
         if commandSelector == #selector(NSResponder.moveUp(_:)) {
-            if !cfg.history.isEmpty {
-                historyIndex = min(cfg.history.count - 1, historyIndex + 1)
-                input.stringValue = cfg.history[historyIndex]
+            if !scopedRecentPrompts.isEmpty {
+                historyIndex = min(scopedRecentPrompts.count - 1, historyIndex + 1)
+                input.stringValue = scopedRecentPrompts[historyIndex]
             }
             return true
         }
         if commandSelector == #selector(NSResponder.moveDown(_:)) {
             if historyIndex > 0 {
                 historyIndex -= 1
-                input.stringValue = cfg.history[historyIndex]
+                input.stringValue = scopedRecentPrompts[historyIndex]
             } else {
                 historyIndex = -1
                 input.stringValue = ""
@@ -3196,8 +4209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     /// Actual pre-AX guards used by deliverToAgentWindow. Testable without a desktop field.
     func deliveryPrecheck(pid: pid_t, wantGen: Int) -> DeliveryBlock? {
-        if isSystemCriticalFrontmost() { return .systemUI }
-        if wantGen != uiGeneration { return .staleGen }
+        if let block = Self.deliveryGuardDecision(systemUI: isSystemCriticalFrontmost(),
+                                                  genCurrent: uiGeneration, genWanted: wantGen) {
+            return block
+        }
         if safetyStopLatched() { return .stopLatch }
         guard let app = NSRunningApplication(processIdentifier: pid),
               app.bundleIdentifier == "Agent.app.toddbruss",
@@ -3205,6 +4220,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             return .wrongApp
         }
         if !AXIsProcessTrusted() { return .noAX }
+        return nil
+    }
+
+    static func deliveryGuardDecision(systemUI: Bool, genCurrent: Int, genWanted: Int) -> DeliveryBlock? {
+        if systemUI { return .systemUI }
+        if genCurrent != genWanted { return .staleGen }
         return nil
     }
 
@@ -3223,14 +4244,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         return .fail("ax-confirm-not-success")
     }
 
+    /// Pure prefill guard used for both initial and fresh post-focus reads.
+    /// An unreadable value or any unrelated non-empty draft is never owned.
+    static func agentDraftCanStage(_ observed: String?, outgoing: String) -> Bool {
+        guard let observed, !outgoing.isEmpty else { return false }
+        return observed.isEmpty || observed == outgoing
+    }
+
     private func deliverToAgentWindow(pid: pid_t, text: String, gen: Int) {
         func fail(_ why: String) {
+            guard uiGeneration == gen, let tag = activeIdentity?.tag,
+                  settleRun(tag: tag, generation: gen, success: false, reason: why,
+                            uncertain: runGate.mayHaveDispatched) else { return }
             agentEventLog("DELIVER fail \(why) gen=\(gen) pid=\(pid)")
             // LANE-MANUAL: uncertain / unsupported AXConfirm never falls back to
             // Return. Draft is preserved. Copy happens only on explicit user action.
-            let manual = noteDeliveryFailure(why: why, tagged: text, userDraft: lastTaskPrompt, gen: gen)
-            if let field = input {
-                // Preserve the user's draft on blocked/manual. Do not leave it empty.
+            let sameProject = conversationBoundary.matches(activeTaskProjectPin)
+            let manual = sameProject && !runGate.upstreamUnconfirmed
+                && noteDeliveryFailure(why: why, tagged: text, userDraft: lastTaskPrompt, gen: gen)
+            if sameProject, let field = input {
+                // Preserve the owned user's draft only in its original scope.
                 field.stringValue = lastTaskPrompt
             }
             if manual {
@@ -3240,7 +4273,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 }
                 flashBorder(.systemOrange)
             } else {
-                stopThinkingState(doneLabel: "Delivery blocked")
+                stopThinkingState(doneLabel: runGate.upstreamUnconfirmed
+                                  ? "Delivery outcome unconfirmed — no retry"
+                                  : "Delivery blocked: \(why)", sticky: true)
                 flashBorder(.systemRed)
             }
         }
@@ -3254,8 +4289,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             case .wrongApp: return fail("wrong-app")
             }
         }
-        let startFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if let startFront, startFront != "Agent.app.toddbruss", startFront != Bundle.main.bundleIdentifier {
+        guard let processPin = AXUpstreamProber.processIdentity(pid: pid),
+              !runGate.mayHaveDispatched,
+              freshUpstreamAvailability(expectedPID: pid) == .idle else {
+            return fail("upstream state busy or unknown")
+        }
+        guard let startFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else {
+            return fail("frontmost identity unknown")
+        }
+        if startFront != "Agent.app.toddbruss", startFront != Bundle.main.bundleIdentifier {
             // We do not activate Agent! (that would steal focus). AX value-set can still work.
             agentEventLog("DELIVER note front=\(startFront) (no activate)")
         }
@@ -3275,16 +4317,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             return fail("no-unique-field")
         }
 
+        // Preserve unrelated text before focus or staging. Read failures are
+        // unknown, not an empty field. A verified missing AXConfirm action can
+        // be offered manual Copy without first changing the upstream draft.
+        var initialRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &initialRef) == .success,
+              let initial = initialRef as? String, Self.agentDraftCanStage(initial, outgoing: text) else {
+            return fail("upstream-draft-unverified-or-existing")
+        }
+        var canSet: DarwinBoolean = false
+        var actions: CFArray?
+        guard AXUIElementIsAttributeSettable(field, kAXValueAttribute as CFString, &canSet) == .success,
+              canSet.boolValue, AXUIElementCopyActionNames(field, &actions) == .success,
+              let actionNames = actions as? [String], actionNames.contains("AXConfirm") else {
+            return fail("ax-confirm-not-success")
+        }
+        guard processPin.matches(AXUpstreamProber.processIdentity(pid: pid)),
+              !isSystemCriticalFrontmost(), uiGeneration == gen, !safetyStopLatched() else {
+            return fail("prefill-guard-changed")
+        }
         // Focused + value, then read-back. No mouse click. Actual focus is read back, not inferred.
         let focusErr = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         guard focusErr == .success else { return fail("ax-focus \(focusErr.rawValue)") }
+        guard CompanionLaunchPolicy.focusPreserved(before: startFront,
+              after: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
+            return fail("backend focus changed — no task sent")
+        }
         var focusedRef: CFTypeRef?
         AXUIElementCopyAttributeValue(field, kAXFocusedAttribute as CFString, &focusedRef)
         guard let focused = focusedRef as? Bool, focused else {
             return fail("ax-focus-not-readback")
         }
-        let setErr = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFTypeRef)
-        guard setErr == .success else { return fail("ax-set \(setErr.rawValue)") }
+        // Fresh field uniqueness, modal observation, process incarnation and
+        // the ORIGINAL value after focus. Do not overwrite a changed draft.
+        guard processPin.matches(AXUpstreamProber.processIdentity(pid: pid)),
+              !isSystemCriticalFrontmost(), uiGeneration == gen, !safetyStopLatched(),
+              let focusedSnap = snapshotAgentFields(pid: pid),
+              uniqueFieldDecision(fieldCount: focusedSnap.fieldCount,
+                                  anyModal: snap1.anyModal || focusedSnap.anyModal,
+                                  subroleUnknown: snap1.subroleUnknown || focusedSnap.subroleUnknown,
+                                  systemUI: isSystemCriticalFrontmost()) == nil,
+              let stagedField = focusedSnap.field, CFEqual(stagedField, field) else {
+            return fail("draft-field-changed-after-focus")
+        }
+        var freshDraftRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(stagedField, kAXValueAttribute as CFString, &freshDraftRef) == .success,
+              let freshDraft = freshDraftRef as? String, freshDraft == initial,
+              Self.agentDraftCanStage(freshDraft, outgoing: text) else {
+            return fail("upstream-draft-changed-after-focus")
+        }
+        guard CompanionLaunchPolicy.focusPreserved(before: startFront,
+              after: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
+            return fail("focus-drift before staging — no task sent")
+        }
+        if freshDraft != text {
+            let setErr = AXUIElementSetAttributeValue(stagedField, kAXValueAttribute as CFString, text as CFTypeRef)
+            guard setErr == .success else { return fail("ax-set \(setErr.rawValue)") }
+        }
         var readRef: CFTypeRef?
         AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &readRef)
         guard let read = readRef as? String, read == text else {
@@ -3295,11 +4384,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         if isSystemCriticalFrontmost() { return fail("system-ui-at-submit") }
         if uiGeneration != gen { return fail("stale-gen-at-submit") }
         if safetyStopLatched() { return fail("stop-latch-at-submit") }
-        if let nowFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-           nowFront != startFront, nowFront != "Agent.app.toddbruss" {
-            return fail("focus-drift \(nowFront)")
+        guard CompanionLaunchPolicy.focusPreserved(before: startFront,
+              after: NSWorkspace.shared.frontmostApplication?.bundleIdentifier) else {
+            return fail("focus-drift — no task sent")
         }
 
+        guard freshUpstreamAvailability(expectedPID: pid) == .idle else {
+            return fail("upstream changed before submit")
+        }
         // Fresh snapshot immediately before AXConfirm. Sticky any-modal across both looks.
         guard let snap2 = snapshotAgentFields(pid: pid) else {
             return fail("no-windows-at-confirm")
@@ -3314,8 +4406,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         ) {
             return fail("recheck-\(why)")
         }
-        guard let field2 = snap2.field else {
-            return fail("no-unique-field-at-confirm")
+        guard let field2 = snap2.field, CFEqual(field2, field) else {
+            return fail("task-field-identity-changed-at-confirm")
         }
         // The unique field must still hold exactly the tagged text.
         var read2Ref: CFTypeRef?
@@ -3330,6 +4422,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
 
         // One-shot AXConfirm. Uncertain / unsupported / failed outcome does NOT fall back to Return.
+        guard !isSystemCriticalFrontmost(), uiGeneration == gen, !safetyStopLatched(),
+              CompanionLaunchPolicy.focusPreserved(before: startFront, after: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+              processPin.matches(AXUpstreamProber.processIdentity(pid: pid)),
+              let tag = activeIdentity?.tag, runGate.activeRunTag == tag,
+              runGate.route == .agent, runGate.isBusy, !runGate.stopRequestClaimed,
+              !runGate.mayHaveDispatched else {
+            return fail("submit guard changed")
+        }
+        submittedAgentProcess = (tag, processPin)
+        runGate.recordDispatchAttempt(tag: tag)
         let confirmErr = AXUIElementPerformAction(field2, "AXConfirm" as CFString)
         agentEventLog("DELIVER ax-confirm err=\(confirmErr.rawValue) gen=\(gen)")
         switch submitOutcome(
@@ -3342,6 +4444,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         case .axConfirm:
             // The only automatic submit. Any prior manual flag is done.
             manualSubmit.clear()
+            // Accepted by AX transport, but execution/queue state not yet proven.
+            // Keep submitting until an exact tagged queue/execution observation.
+            runGate.noteAgentTransportAccepted(tag: tag)
             return
         case .fail(let why):
             return fail(why)
@@ -3363,6 +4468,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     func detectReadinessIssues() -> [(label: String, fix: String, pane: String)] {
+        if taskRouteMode == .textOnly { return [] } // no desktop authority required
         var issues: [(String, String, String)] = []
         if !AXIsProcessTrusted() {
             agentEventLog("AX passive-missing no-prompt")
@@ -3477,34 +4583,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         openMagicWizard()
     }
 
+    static func explicitStopTargetsOwnedRun(_ gate: RunGate) -> Bool {
+        gate.activeRunTag != nil && (gate.isBusy || gate.upstreamUnconfirmed)
+    }
+
+    static func explicitOwnedStopRequest(_ raw: String) -> Bool {
+        let clean = raw.precomposedStringWithCanonicalMapping.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        // "Stop listening", "mute mic", "quiet" and "pause" are not
+        // authorization to cancel an upstream task.
+        return ["stop", "cancel", "abort", "nevermind", "never mind",
+                "停止", "取消", "중지", "취소", "стоп", "отмена"].contains(clean)
+    }
+
+    private func handleExplicitStop(_ raw: String) {
+        rearmAfterTTS = false
+        input.stringValue = ""
+        stopListening()
+        if Self.explicitOwnedStopRequest(raw), Self.explicitStopTargetsOwnedRun(runGate) {
+            stopCurrentTask()
+        } else {
+            // Local mic dismissal only: do not claim external cancellation.
+            collapseIsland()
+        }
+    }
+
     private func submit(fromVoice: Bool) {
         stopListening()
+        if explicitTakeover.pausedByUser {
+            islandLabel.stringValue = "Taken over — choose Resume for New Task"
+            return
+        }
         let text = cleanTranscript(input.stringValue)
-        if isSpokenStop(text) {
-            rearmAfterTTS = false
-            input.stringValue = ""
-            collapseIsland()
+        if isSpokenStop(text) || Self.explicitOwnedStopRequest(text) {
+            handleExplicitStop(text)
             return
         }
         guard !text.isEmpty else {
             collapseIsland()
             return
         }
-        if !detectReadinessIssues().isEmpty {
+        // A direct local-open intent or unsupported legacy helper is handled
+        // before any Agent! readiness wizard, history lookup or upstream probe.
+        if LocalOpenEntrypoint.decide(text: text, textOnly: taskRouteMode == .textOnly,
+                pendingFollow: pendingCardFollowRequest != nil,
+                continuation: ContextStore.isContinuation(text), originalOverride: nil) != .notLocal {
+            submitText(text, fromVoice: fromVoice)
+            return
+        }
+        if ContextStore.isDiscordDraftRequest(text)
+            || (taskRouteMode != .textOnly && pendingCardFollowRequest == nil
+                && !ContextStore.isContinuation(text) && isScreenQuestion(text)) {
+            submitText(text, fromVoice: fromVoice)
+            return
+        }
+        if taskRouteMode != .textOnly, !detectReadinessIssues().isEmpty {
             promptAccessibilityFix(force: true)
             startAccessibilitySelfDetect()
             return
         }
-        cfg.history.removeAll { $0 == text }
-        cfg.history.insert(text, at: 0)
-        if cfg.history.count > 20 { cfg.history = Array(cfg.history.prefix(20)) }
-        saveConfig(cfg)
-        lastTaskPrompt = text
-        if let prior = findRecentMatchingTask(for: text), let priorSummary = prior.summary {
-            input.stringValue = ""
-            showGenUICard(title: "Found recent result — run again or accept?", summary: priorSummary, preflightRepeat: true, source: .preflight)
-            return
+        // Refuse overlapping or unresolved work before mutating lastTaskPrompt,
+        // history or opening a previous-result card. Explicit idle may release
+        // only the interlock, not manufacture a cancelled/complete result.
+        if !runGate.canSubmit() {
+            if taskRouteMode != .textOnly { runGate.recoverAgentIdle(freshUpstreamAvailability()) }
+            guard runGate.canSubmit() else {
+                islandLabel.stringValue = "Prior run unresolved — no new task sent"
+                return
+            }
         }
+        if !ContextStore.containsCredentialLike(text), redactSensitiveText(text).redactedCount == 0 {
+            scopedRecentPrompts.removeAll { $0 == text }
+            scopedRecentPrompts.insert(text, at: 0)
+            if scopedRecentPrompts.count > 20 { scopedRecentPrompts = Array(scopedRecentPrompts.prefix(20)) }
+        }
+        lastTaskPrompt = text
+        // Never silently reuse a global upstream history match. A repeated
+        // literal prompt is a new explicit submission, not a cached result.
         submitText(text, fromVoice: fromVoice)
     }
 
@@ -3562,13 +4717,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         bg.layer?.borderWidth = 0.9
         bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
 
-        cornerTitleLabel = NSTextField(labelWithString: "To Do Roller")
+        cornerTitleLabel = NSTextField(labelWithString: "Task status")
         cornerTitleLabel.frame = NSRect(x: 14, y: h - 30, width: 112, height: 18)
         cornerTitleLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
         cornerTitleLabel.textColor = NSColor(calibratedRed: 0.25, green: 0.85, blue: 1.0, alpha: 0.95)
         bg.addSubview(cornerTitleLabel)
 
-        cornerPauseBtn = makePillButton(title: "⏸ Pause", primary: false, action: #selector(togglePauseTask))
+        cornerPauseBtn = makePillButton(title: "Timeline", primary: false, action: #selector(openTaskTimeline))
+        cornerPauseBtn.toolTip = "Show local run receipts and available controls"
         cornerPauseBtn.frame = NSRect(x: w - 152, y: h - 35, width: 74, height: 26)
         bg.addSubview(cornerPauseBtn)
 
@@ -3586,7 +4742,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         bg.addSubview(cornerTodoStack)
 
         cornerInstrField = NSTextField(frame: NSRect(x: 14, y: 10, width: w - 28, height: 24))
-        cornerInstrField.placeholderString = "Add mid-task instruction… ⏎"
+        cornerInstrField.placeholderString = "Live steering unavailable — Stop or wait"
+        cornerInstrField.isEditable = false
+        cornerInstrField.isEnabled = false
+        cornerInstrField.toolTip = "No verified same-run steering protocol. Stop or wait, then enter a new task."
         cornerInstrField.font = .systemFont(ofSize: 11.5)
         cornerInstrField.textColor = .white
         cornerInstrField.backgroundColor = NSColor.white.withAlphaComponent(0.08)
@@ -3689,36 +4848,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         submitText(text, fromVoice: false)
     }
 
-    /// Actual mid-task path. Returns false if the safety hold rejects it (no Updated, no write).
+    /// The current upstream app has no verified per-run steering contract.
+    /// Never forward an instruction through its untagged shared control file.
     func midTaskInstruction(_ instr: String) -> Bool {
-        let trimmed = instr.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        if safetyStopLatched() {
-            agentEventLog("MIDTASK rejected latched")
-            return false
-        }
-        writeControlFile(paused: isPausedState, stop: false, instruction: trimmed)
-        return true
+        if instr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        if let tag = runGate.activeRunTag { runGate.noteUnavailableControl(.textSteering, tag: tag) }
+        agentEventLog("MIDTASK blocked — exact-run steering unavailable")
+        return false
     }
 
     @objc private func sendMidTaskInstruction() {
         let instr = cornerInstrField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !instr.isEmpty else { return }
-        guard midTaskInstruction(instr) else {
-            // Do not clear the draft. Do not report Updated.
-            cornerTitleLabel.stringValue = "Held (safety)"
-            return
-        }
-        cornerInstrField.stringValue = ""
-        cornerTitleLabel.stringValue = "Updated ✓"
-        currentTodos.append(TodoItem(text: instr, done: false))
-        refreshCornerTodoRows()
+        _ = midTaskInstruction(instr)
+        // Preserve any typed draft. Do not claim it was delivered or display
+        // an instruction as actual backend progress.
+        cornerTitleLabel.stringValue = "Live steering unavailable"
     }
 
     /// True only when a *safety* stop is on disk. Ordinary task Stop (no safety reason)
     /// does not latch this, so a later user run can still proceed.
     /// Separate durable sentinel. Ordinary Stop / queued / midtask / restart cannot remove it.
-    /// Only `user_clear:true` + `stop:false` in the control file (or Roman deleting the sentinel) lifts the hold.
+    /// Only deliberate user-controlled sentinel removal lifts the safety hold.
     private func writeSentinel(_ url: URL? = nil) {
         let target = url ?? safetySentinelURL
         // Already latched with the canonical safety reason: keep the original ts.
@@ -3769,7 +4920,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         let sentURL = sentinel ?? safetySentinelURL
         // Sentinel is the durable hold. The control file cannot drop it.
         // user_clear in the control file is NOT honored (any writer could set it).
-        // Roman lifts the hold by deleting the sentinel file.
+        // the user lifts the hold by deleting the sentinel file.
         let sent = sentinelLatched(sentURL)
         if let data = try? Data(contentsOf: target),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -3831,7 +4982,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     func writeControlFile(paused: Bool, stop: Bool, instruction: String? = nil, at url: URL? = nil, sentinel: URL? = nil) {
-        let target = url ?? skydiveControlURL
+        // Retained only for the isolated safety-file fixtures. A live
+        // untagged write may release another run's stop or steering state.
+        #if AGENT_TEST
+        guard let target = url, sentinel != nil else { return }
+        #else
+        return
+        #endif
+        #if AGENT_TEST
         let latched = safetyStopLatched(at: target, sentinel: sentinel)
         if latched {
             // Preserve the hold. Do not write a mid-task instruction while latched.
@@ -3844,51 +5002,251 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         if let data = try? JSONSerialization.data(withJSONObject: obj) {
             atomicWrite(data, to: target)
         }
+        #endif
     }
 
     @objc private func togglePauseTask() {
-        isPausedState.toggle()
-        writeControlFile(paused: isPausedState, stop: false)
-        cornerPauseBtn.attributedTitle = NSAttributedString(
-            string: isPausedState ? "▶ Resume" : "⏸ Pause",
-            attributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: NSColor.white]
-        )
-        cornerTitleLabel.stringValue = isPausedState ? "Paused" : "To Do Roller"
-        orbButton.layer?.backgroundColor = isPausedState
-            ? NSColor.systemOrange.withAlphaComponent(0.85).cgColor
-            : NSColor(calibratedRed: 0.04, green: 0.10, blue: 0.22, alpha: 1.0).cgColor
+        // No verified task-scoped pause/resume API is available. Do not
+        // synthesize a paused state or mutate the backend's global file.
+        isPausedState = false
+        if let tag = runGate.activeRunTag { runGate.noteUnavailableControl(.pause, tag: tag) }
+        cornerTitleLabel?.stringValue = "Pause unavailable — use Stop"
+    }
+
+    @objc private func takeOverTask() {
+        guard Thread.isMainThread, !isFixtureBuild else { return }
+        invalidateTeachPresentation("Taken over — teach cleared.")
+        MainActor.assumeIsolated { localContextWindow?.close() }
+        rearmAfterTTS = false
+        stopListening()
+        localContextSlot.clearScope()
+        let action = explicitTakeover.takeOver(gate: runGate)
+        takeoverMenuItem?.state = .on
+        switch action {
+        case .noChange:
+            return
+        case .cancelOwned(let tag):
+            // Exact existing stop route: no arbitrary process kill or
+            // untagged Agent!/MCP pause. Unsupported cancellation stays
+            // uncertain. The separate user interlock remains paused.
+            stopOwnedRun(tag: tag)
+            islandLabel.stringValue = "Taken over — owned stop requested"
+        case .waitingForOwnedDrain:
+            islandLabel.stringValue = "Taken over — awaiting owned worker"
+        case .pauseOnly, .blockedUncertain:
+            // Revoke stale delayed work even when no executor is active.
+            uiGeneration &+= 1
+            pendingDeliverWork?.cancel(); pendingDeliverWork = nil
+            manualSubmit.clear()
+            abandonActiveRun(reason: "user takeover")
+            conversation = nil
+            stopThinkingState(doneLabel: action == .pauseOnly ? "Taken over by you" : "Taken over — prior outcome unknown", sticky: true)
+            cornerTodoPanel?.orderOut(nil)
+        }
+        agentEventLog("TAKEOVER explicit user request")
+    }
+
+    @objc private func resumeForNewTask() {
+        guard Thread.isMainThread else { return }
+        MainActor.assumeIsolated { reviewResumeForNewTask() }
+    }
+
+    /// No input is sent during reconciliation. Read exact original composer
+    /// before and after explicit review; if focus/identity/value changed or is
+    /// unavailable, keep the unknown lease. No raw draft appears in alert/log.
+    @MainActor private func reviewUnresolvedDiscordInsertion() -> Bool {
+        guard let held=discordUnresolved else{return true}
+        guard let first=discordDraftTransport.observe(),first.matchesOrigin(held.target),first.composerFocused else {
+            islandLabel.stringValue="Return to original Discord composer to verify; no execution"
+            return false
+        }
+        let before=SHA256.hash(data:Data(first.value.utf8)).map{String(format:"%02x",$0)}.joined()
+        guard first.value.isEmpty || before==held.expectedDigest else {
+            islandLabel.stringValue="Original composer has different content — unresolved; no execution"
+            return false
+        }
+        let alert=NSAlert()
+        alert.messageText="Review previous Discord draft insertion"
+        alert.informativeText = "The exact original composer is currently " + (first.value.isEmpty ? "empty." : "showing the reviewed draft.") +
+            " This does not replay, Send, or establish what happened earlier. Acknowledge the independently observed current composer state to allow a new request."
+        let cancel=alert.addButton(withTitle:"Cancel")
+        let confirm=alert.addButton(withTitle:"Acknowledge Current Composer")
+        cancel.keyEquivalent="\r";confirm.keyEquivalent=""
+        guard alert.runModal() == .alertSecondButtonReturn, !agentHeld,!safetyStopLatched(),
+              let second=discordDraftTransport.observe(),second.matchesOrigin(held.target),second.composerFocused,
+              SHA256.hash(data:Data(second.value.utf8)).map({String(format:"%02x",$0)}).joined()==before,
+              discordUnresolved?.lease==held.lease,
+              runGate.sharedExecutionGate.reconcile(held.lease,evidence:.verifiedOwnedTerminal) else {
+            islandLabel.stringValue="Composer changed or review declined — still blocked"
+            return false
+        }
+        discordUnresolved=nil
+        return true
+    }
+
+    @MainActor private func reviewResumeForNewTask() {
+        guard !isFixtureBuild, !agentHeld, !safetyStopLatched(), !isSystemCriticalFrontmost() else { return }
+        let gen = uiGeneration
+        var reviewedNewTask = false
+        if discordUnresolved != nil {
+            guard reviewUnresolvedDiscordInsertion() else{return}
+            reviewedNewTask = true
+        }
+        if runGate.upstreamUnconfirmed {
+            // Only a native local launch has a reviewed local reconciliation
+            // adapter. Never clear an unresolved Agent!/MCP/other task by
+            // pressing Resume or accepting a user assertion of completion.
+            guard runGate.route == .local, let tag = runGate.activeRunTag,
+                  let observation = localOpenFlow.reconciliation(tag: tag) else {
+                islandLabel.stringValue = runGate.route == .local
+                    ? "Awaiting exact app launch callback and process verification"
+                    : "Prior task unconfirmed — review its backend; cannot resume"
+                return
+            }
+            let alert = NSAlert()
+            alert.messageText = "Review previous app open"
+            alert.informativeText = "\(observation.appPath)\n\(observation.summary)\n\nThe previous outcome remains uncertain. This review only releases the drained local worker's interlock for a brand-new request. Nothing will be closed, opened or replayed."
+            alert.addButton(withTitle: "Cancel")
+            let approve = alert.addButton(withTitle: "Acknowledge & Allow New Task")
+            alert.buttons.first?.keyEquivalent = "\r"; approve.keyEquivalent = ""
+            guard alert.runModal() == .alertSecondButtonReturn,
+                  !agentHeld, !safetyStopLatched(), !isSystemCriticalFrontmost(),
+                  uiGeneration == gen, runGate.route == .local,
+                  runGate.activeRunTag == tag, runGate.upstreamUnconfirmed,
+                  localOpenFlow.consumeReconciliation(tag: tag, reviewed: observation, userConfirmed: true),
+                  runGate.resolveLocalLaunchAfterReview(tag: tag, verifiedDrained: true, userReviewed: true) else {
+                islandLabel.stringValue = "Review changed or declined — still blocked"
+                return
+            }
+            reviewedNewTask = true
+        }
+        guard runGate.canResumeFromUserPause() else {
+            islandLabel.stringValue = runGate.sharedExecutionGate.snapshot.blockMessage ?? "Owned worker still draining — no new task"
+            return
+        }
+        guard explicitTakeover.pausedByUser else {
+            islandLabel.stringValue = reviewedNewTask
+                ? "Worker reviewed — prior outcome uncertain; enter a new task"
+                : "Ready for a new task"
+            return
+        }
+        if !reviewedNewTask {
+            let alert = NSAlert()
+            alert.messageText = "Allow a new SoloDive task?"
+            alert.informativeText = "Take Over does not pause or resume Agent! itself. This only permits a newly entered request with fresh scope and approval. Previous tasks are never automatically repeated; an earlier provider request may still have completed or incurred usage."
+            alert.addButton(withTitle: "Cancel")
+            let approve = alert.addButton(withTitle: "Allow New Task")
+            alert.buttons.first?.keyEquivalent = "\r"; approve.keyEquivalent = ""
+            reviewedNewTask = alert.runModal() == .alertSecondButtonReturn
+        }
+        guard reviewedNewTask, uiGeneration == gen, !agentHeld, !safetyStopLatched(),
+              !isSystemCriticalFrontmost(),
+              explicitTakeover.resumeForNewRequest(userConfirmed: true, gate: runGate) else { return }
+        // Remove previous context/steering/target permits. Preserve any
+        // user-edited input text for review but never send it automatically.
+        uiGeneration &+= 1
+        rearmAfterTTS = false
+        localContextSlot.clearScope()
+        manualSubmit.clear()
+        abandonActiveRun(reason: "user allowed new task")
+        conversation = nil
+        takeoverMenuItem?.state = .off
+        islandLabel.stringValue = "Ready — enter a fresh request"
+        agentEventLog("TAKEOVER explicit new-task approval")
     }
 
     @objc private func stopCurrentTask() {
-        // Reject late thinking/history/deliver callbacks from the cancelled run.
+        invalidateTeachPresentation("Stopped — teach cleared.")
+        localContextSlot.clearScope()
+        // Exactly one Stop attempt per run, even after failed or uncertain
+        // cancellation. Never replay AXPress on another click.
+        guard let tag = runGate.activeRunTag, runGate.claimStopRequest(tag: tag) else { return }
+        stopOwnedRun(tag: tag)
+    }
+
+    private func stopOwnedRun(tag: String) {
         uiGeneration &+= 1
-        abandonActiveRun(reason: "stop")
+        let route = runGate.route
+        let attempted = runGate.mayHaveDispatched
+        let pinned = submittedAgentProcess?.tag == tag ? submittedAgentProcess?.identity : nil
+        abandonActiveRun(reason: "stop", preservingHistoryTag: tag)
         pendingDeliverWork?.cancel()
         pendingDeliverWork = nil
-        textOnlyEngine?.cancel()
+        if route == .text { textOnlyEngine?.cancel() }
         isPausedState = false
-        writeControlFile(paused: false, stop: true)
-        if let proc = activeWebProcess, proc.isRunning {
-            proc.terminate()
-        }
-        activeWebProcess = nil
-        stopThinkingState(doneLabel: "Stopped")
+        // claimStopRequest transitioned this exact run before any side effect.
+        stopThinkingState(doneLabel: "Cancelling…", sticky: true)
         collapseIsland()
         cornerTodoPanel.orderOut(nil)
+        if route == .text {
+            // Wait for the exact text worker's return. It prevents further
+            // requests, but a transmitted provider request may still consume
+            // quota or complete remotely.
+            return
+        }
+        if route == .web || route == .screen {
+            if let proc = activeWebProcess, proc.isRunning { proc.terminate() }
+            // Child termination is not proof that delegated side effects ceased.
+            _ = settleHistoryCancellation(tag: tag, confirmed: false, reason: "helper outcome unknown")
+            stopThinkingState(doneLabel: "Helper stop requested — outcome unconfirmed", sticky: true)
+            return
+        }
+        if route == .local && attempted {
+            // NSWorkspace opening cannot be undone or safely canceled by
+            // killing the launched target. Actual native callback is needed
+            // before a separate user-reviewed reconciliation.
+            _ = settleHistoryCancellation(tag: tag, confirmed: false, reason: "native open outcome unknown")
+            stopThinkingState(doneLabel: "Open stop requested — await callback and review", sticky: true)
+            return
+        }
+        if route != .agent || !attempted {
+            _ = settleHistoryCancellation(tag: tag, confirmed: true)
+            stopThinkingState(doneLabel: "Cancelled before delivery", sticky: true)
+            return
+        }
+        // Refuse a different process incarnation, including PID reuse or a
+        // replacement app. The prober repeats this pin before native press
+        // and every postcondition observation.
+        guard !agentHeld, !safetyStopLatched(), !isSystemCriticalFrontmost(),
+              let pinned, pinned.matches(AXUpstreamProber.processIdentity(pid: pinned.pid)) else {
+            _ = settleHistoryCancellation(tag: tag, confirmed: false, reason: "submitted Agent! process or safe action boundary unverified")
+            stopThinkingState(doneLabel: "Stop unconfirmed — review Agent!", sticky: true)
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let prober = AXUpstreamProber(expectedProcess: pinned)
+            let outcome = UpstreamStop(prober: prober).requestStop(runTag: tag, pid: pinned.pid)
+            DispatchQueue.main.async {
+                guard self.runGate.activeRunTag == tag else { return }
+                switch outcome {
+                case .cancelledConfirmed:
+                    guard self.settleHistoryCancellation(tag: tag, confirmed: true) else { return }
+                    self.stopThinkingState(doneLabel: "Cancelled ✓", sticky: true)
+                    agentEventLog("STOP confirmed tag=\(tag)")
+                case .localOnly(let reason):
+                    guard self.settleHistoryCancellation(tag: tag, confirmed: false, reason: reason) else { return }
+                    self.stopThinkingState(doneLabel: "Stop is local only — cancel in Agent!", sticky: true)
+                    self.islandLabel.stringValue = "Not confirmed: \(reason). Cancel in Agent!."
+                    self.flashBorder(.systemOrange)
+                    agentEventLog("STOP local-only tag=\(tag) reason=\(reason)")
+                }
+            }
+        }
     }
 
     private func showCornerTodoHUD() {
         cornerAutoHideWork?.cancel()
         let sf = (panel.screen ?? NSScreen.main)?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let w: CGFloat = 284
-        let rows = max(2, min(6, currentTodos.count))
+        let rows = 4
         let h: CGFloat = 92 + CGFloat(rows) * 24
         cornerTodoPanel.setFrame(NSRect(x: sf.maxX - w - 14, y: sf.maxY - h - 54, width: w, height: h), display: true)
         cornerTitleLabel.frame = NSRect(x: 14, y: h - 30, width: 112, height: 18)
-        cornerTitleLabel.stringValue = "To Do Roller"
+        cornerTitleLabel.stringValue = "Task status"
         cornerPauseBtn.frame = NSRect(x: w - 152, y: h - 35, width: 74, height: 26)
         cornerPauseBtn.attributedTitle = NSAttributedString(
-            string: "⏸ Pause",
+            string: "Timeline",
             attributes: [.font: NSFont.systemFont(ofSize: 11.5, weight: .semibold), .foregroundColor: NSColor.white]
         )
         cornerStopBtn.frame = NSRect(x: w - 74, y: h - 35, width: 62, height: 26)
@@ -3898,45 +5256,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         cornerTodoPanel.orderFrontRegardless()
     }
 
-    private func refreshCornerTodoRows() {
-        guard cornerTodoStack != nil else { return }
-        cornerTodoStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        let items = currentTodos.isEmpty ? [TodoItem(text: "Preparing plan…", done: false)] : currentTodos
-        var foundActive = false
-        for item in items.prefix(6) {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 8
-            row.alignment = .centerY
+    private func refreshCornerTodoRows() { populateReceiptRows(cornerTodoStack) }
 
-            let iconView = NSImageView()
-            iconView.translatesAutoresizingMaskIntoConstraints = false
-            iconView.widthAnchor.constraint(equalToConstant: 14).isActive = true
-            iconView.heightAnchor.constraint(equalToConstant: 14).isActive = true
-
-            let label = NSTextField(labelWithString: item.text)
-            label.font = .systemFont(ofSize: 12.0, weight: item.done ? .regular : .medium)
-            label.lineBreakMode = .byTruncatingTail
-
-            if item.done {
-                iconView.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Done")
-                iconView.contentTintColor = NSColor(calibratedRed: 0.20, green: 0.78, blue: 0.35, alpha: 1.0)
-                label.textColor = NSColor.white.withAlphaComponent(0.60)
-            } else if !foundActive {
-                foundActive = true
-                iconView.image = NSImage(systemSymbolName: "circle.inset.filled", accessibilityDescription: "Now")
-                iconView.contentTintColor = NSColor(calibratedRed: 0.0, green: 0.90, blue: 1.0, alpha: 1.0)
-                label.textColor = NSColor.white.withAlphaComponent(0.96)
-            } else {
-                iconView.image = NSImage(systemSymbolName: "circle", accessibilityDescription: "Next")
-                iconView.contentTintColor = NSColor.white.withAlphaComponent(0.32)
-                label.textColor = NSColor.white.withAlphaComponent(0.48)
-            }
-            row.addArrangedSubview(iconView)
-            row.addArrangedSubview(label)
-            cornerTodoStack.addArrangedSubview(row)
-        }
-    }
 
     private func scheduleHideCornerHUD(delay: TimeInterval) {
         cornerAutoHideWork?.cancel()
@@ -3948,11 +5269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     private func isWebTask(_ text: String) -> Bool {
-        let lower = text.lowercased()
-        let desktopHints = ["roblox", "finder", "xcode", "terminal", "system settings", "notes", "spotify", "slack", "discord"]
-        if desktopHints.contains(where: { lower.contains($0) }) { return false }
-        let webHints = ["http://", "https://", "chrome", "browser", "website", "search", "online", "ticket", "flight", "hotel", "bus ", "price", "google", ".com", ".org", ".asia", ".io"]
-        return FileManager.default.isExecutableFile(atPath: skydiveWebBin.path) && webHints.contains(where: { lower.contains($0) })
+        LocalOpenEntrypoint.webIntent(text)
     }
 
     private func isScreenQuestion(_ text: String) -> Bool {
@@ -3960,6 +5277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         // ("PREVIOUS ANSWER" contains the "answer" hint).
         if text.hasPrefix("[FORCE FRESH RUN") { return false }
         let lower = text.lowercased()
+        if lower.hasPrefix("agent!:") || lower.hasPrefix("agent:") { return false }
         let actionVerbs = ["open ", "build ", "create ", "make ", "click ", "search ", "find ", "book ", "go to "]
         if actionVerbs.contains(where: { lower.hasPrefix($0) }) { return false }
         let qHints = ["reply", "answer", "discord", "slack", "email", "what is", "explain", "help me", "on my screen", "how do i", "what's this"]
@@ -4008,57 +5326,133 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         return (result, count)
     }
 
-    private func captureActiveScreenContext() -> String {
-        let front = NSWorkspace.shared.frontmostApplication
-        let appName = front?.localizedName ?? "Unknown App"
-        var lines: [String] = ["Frontmost app: \(appName)"]
+    // Legacy full-screen OCR plus implicit zai-code transmission is no
+    // longer a supported route. A future screen adapter must have a selected,
+    // bounded context and explicit recipient/provider consent, not a global
+    // screenshot and a guessed external process.
 
-        if let pid = front?.processIdentifier, AXIsProcessTrusted() {
-            let axApp = AXUIElementCreateApplication(pid)
-            var focusedWin: CFTypeRef?
-            AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &focusedWin)
-            if let win = focusedWin {
-                var titleRef: CFTypeRef?
-                AXUIElementCopyAttributeValue(win as! AXUIElement, kAXTitleAttribute as CFString, &titleRef)
-                if let t = titleRef as? String, !t.isEmpty {
-                    lines.append("Window title: \(t)")
-                }
-            }
+    // Read-only fail-closed observation, never a generic history/terminal text scan.
+    // An inaccessible or ambiguous Agent! window means unknown, not idle.
+    private func freshUpstreamAvailability(expectedPID: pid_t? = nil) -> UpstreamAvailability {
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == "Agent.app.toddbruss" && !$0.isTerminated
         }
-
-        // Vision OCR on screen capture (works whenever Screen Recording is allowed)
-        let tmpShot = "/tmp/skydive_ocr_\(ProcessInfo.processInfo.processIdentifier).png"
-        let sc = Process()
-        sc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        sc.arguments = ["-x", "-t", "png", tmpShot]
-        try? sc.run()
-        sc.waitUntilExit()
-        if let nsImg = NSImage(contentsOfFile: tmpShot),
-           let cgImg = nsImg.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            var ocrTexts: [String] = []
-            let req = VNRecognizeTextRequest { r, _ in
-                if let obs = r.results as? [VNRecognizedTextObservation] {
-                    ocrTexts = obs.compactMap { $0.topCandidates(1).first?.string }
-                }
+        if apps.isEmpty { return expectedPID == nil ? .notRunning : .unknown }
+        guard apps.count == 1, let app = apps.first,
+              expectedPID == nil || app.processIdentifier == expectedPID,
+              AXIsProcessTrusted() else { return .unknown }
+        // R02 authoritative positive idle: an unknown/ambiguous observation
+        // never clears a previous interlock or authorizes a new task. A new
+        // process's idle state is not proof about the old submitted run.
+        if runGate.route == .agent && runGate.upstreamUnconfirmed {
+            guard let pinned = submittedAgentProcess, pinned.tag == runGate.activeRunTag,
+                  pinned.identity.matches(AXUpstreamProber.processIdentity(pid: app.processIdentifier)) else {
+                return .unknown
             }
-            req.recognitionLevel = .fast
-            let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
-            try? handler.perform([req])
-            if !ocrTexts.isEmpty {
-                lines.append("Visible screen text:\n" + ocrTexts.prefix(45).joined(separator: " | "))
-            }
+            return AXUpstreamProber(expectedProcess: pinned.identity)
+                .verifiedIdle(pid: app.processIdentifier) ? .idle : .unknown
         }
-        try? FileManager.default.removeItem(atPath: tmpShot)
-        let joined = lines.joined(separator: "\n")
-        let (safeText, redactedCount) = redactSensitiveText(joined)
-        if redactedCount > 0 {
-            return "[Privacy Mask: \(redactedCount) sensitive token(s) redacted]\n" + safeText
-        }
-        return safeText
+        return AXUpstreamProber().verifiedIdle(pid: app.processIdentifier) ? .idle : .unknown
     }
 
-    private func submitText(_ text: String, fromVoice: Bool) {
-        if agentHeld || isFixtureBuild { return }
+    // The same generation/tag guard is shared by all real route callbacks.
+    // No styling/UI access here: isolated source tests can exercise this function.
+    @discardableResult
+    func settleRun(tag: String, generation: Int, success: Bool, reason: String = "", uncertain: Bool = false) -> Bool {
+        guard generation == uiGeneration, runGate.activeRunTag == tag, runGate.isBusy else { return false }
+        if case .cancelRequested = runGate.phase { return false }
+        if success { runGate.markCompleted(runTag: tag) }
+        else { runGate.markBlocked(runTag: tag, reason: reason, uncertain: uncertain) }
+        closeHistoryCapture(tag: tag, status: success ? .completed : (uncertain ? .uncertain : .failed))
+        return true
+    }
+
+    // A text-only history report does not prove upstream completion, success
+    // or idle. Preserve the interlock until authoritative idle/Stop evidence.
+    @discardableResult
+    func settleReportedSummary(tag: String, generation: Int) -> Bool {
+        settleRun(tag: tag, generation: generation, success: false,
+                  reason: "Upstream summary received; outcome unverified", uncertain: true)
+    }
+
+    /// Only an exact run-correlated stop callback can record cancellation.
+    /// Local-only/ambiguous stops record uncertainty, not success or cancellation.
+    @discardableResult
+    func settleHistoryCancellation(tag: String, confirmed: Bool, reason: String = "") -> Bool {
+        guard runGate.activeRunTag == tag else { return false }
+        // A completed run must never be retroactively labelled cancelled.
+        switch runGate.phase {
+        case .cancelRequested, .cancelLocalOnly: break
+        case .blocked:
+            guard runGate.upstreamUnconfirmed else { return false }
+        default: return false
+        }
+        if confirmed { runGate.markCancelledConfirmed(runTag: tag) }
+        else { runGate.markCancelLocalOnly(runTag: tag, reason: reason) }
+        closeHistoryCapture(tag: tag, status: confirmed ? .cancelled : .uncertain)
+        return true
+    }
+
+    private func deliveryBlocked(_ label: String, gen: Int, uncertain: Bool = false) {
+        guard let tag = activeIdentity?.tag,
+              settleRun(tag: tag, generation: gen, success: false, reason: label, uncertain: uncertain) else { return }
+        if conversationBoundary.matches(activeTaskProjectPin) { input?.stringValue = lastTaskPrompt }
+        stopThinkingState(doneLabel: label, sticky: true)
+    }
+
+    /// Classify only the literal user request, never the untrusted envelope.
+    private func contextRoute(for text: String) -> FollowContextRoute? {
+        if taskRouteMode == .textOnly { return .textOnly }
+        if isWebTask(text) { return nil }  // no context to a different helper
+        if isScreenQuestion(text) { return .screen }
+        return .agent
+    }
+
+    private func observeConversationScope(route: FollowContextRoute,
+        discordSnapshot: DiscordInsert.Snapshot<AXDiscordDraftTransport.Handle>? = nil
+    ) -> LiveConversationScope? {
+        if route == .textOnly { return .textOnly }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return nil }
+        if DiscordInsert.isDiscordBundle(front.bundleIdentifier) {
+            guard let snap = discordSnapshot ?? discordDraftTransport.observe(),
+                  snap.identity.bundleID == front.bundleIdentifier,
+                  snap.identity.pid == front.processIdentifier,
+                  snap.identity.launchedAt == front.launchDate else { return nil }
+            return .discord(snap)
+        }
+        return LocalDocumentScope.observe(front: front).map(LiveConversationScope.localDocument)
+    }
+
+    /// nil is a refused contextual submission (do not send a standalone
+    /// pronoun command by accident). Empty string means no context requested.
+    /// The permit is consumed only once, immediately before the chosen route.
+    private func consumeFollowContext(request: String, route: FollowContextRoute, gen: Int) -> String? {
+        guard gen == uiGeneration else { return nil }
+        guard conversationBoundary.matches(activeTaskProjectPin) else {
+            deliveryBlocked("Project/session changed — no task sent", gen: gen)
+            return nil
+        }
+        guard var delivery = followContextDelivery else { return "" }
+        let outcome = delivery.consume(request: request, activeRunID: activeRunID,
+            generation: gen, project: conversationBoundary.pin, route: route,
+            currentScope: observeConversationScope(route: route))
+        followContextDelivery = delivery
+        switch outcome {
+        case .envelope(let envelope): return envelope
+        case .refused:
+            deliveryBlocked("Prior context changed — no task sent", gen: gen)
+            return nil
+        }
+    }
+
+    private func submitText(_ text: String, fromVoice: Bool, originalRequestOverride: String? = nil) {
+        if explicitTakeover.pausedByUser {
+            islandLabel.stringValue = "Taken over — choose Resume for New Task"
+            return
+        }
+        invalidateTeachPresentation("New task — teach cleared.")
+        if agentHeld || isFixtureBuild { localContextSlot.clearScope(); return }
+        if taskRouteMode != .textOnly { localContextSlot.clearScope() }
         // Safety: never synthesize a task while a system-critical surface is frontmost,
         // or while a safety-stop is latched.
         if isSystemCriticalFrontmost() {
@@ -4070,17 +5464,146 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             agentEventLog("SAFETY-LATCH reject submit")
             return
         }
+        switch LocalOpenEntrypoint.decide(text: text, textOnly: taskRouteMode == .textOnly,
+                pendingFollow: pendingCardFollowRequest != nil,
+                continuation: ContextStore.isContinuation(text), originalOverride: originalRequestOverride) {
+        case .notLocal:
+            break
+        case .review(let local):
+            // submitText is also called by legacy nonisolated helpers.
+            // Only an actual main-thread UI event can reach app review.
+            guard Thread.isMainThread else { return }
+            MainActor.assumeIsolated { submitNativeOpen(local, request: text) }
+            return
+        case .replayRefused:
+            islandLabel.stringValue = "Enter a new literal open App Name request for review"
+            return
+        case .legacyLocalUnavailable:
+            islandLabel.stringValue = "This local action has no reviewed adapter — nothing done"
+            return
+        case .webUnavailable:
+            // The old arbitrary executable helper and silent Agent fallback
+            // remain blocked until a reviewed web adapter is wired.
+            islandLabel.stringValue = "Web automation unavailable — no task sent"
+            return
+        }
+        // Explicit prior-draft shortcut is a local verified presentation,
+        // not a new Agent!/provider task or automatic prefill. Even if original
+        // result came from the screen helper, no cross-route transmission occurs.
+        if ContextStore.isDiscordDraftRequest(text) {
+            guard taskRouteMode != .textOnly else {
+                islandLabel.stringValue = "Text-only cannot insert into apps — use Copy"
+                return
+            }
+            if let expected = pendingCardFollowRequest, expected != text {
+                pendingCardFollowRequest = nil
+                islandLabel.stringValue = "Follow-up edited — confirm the new text again"
+                return
+            }
+            guard runGate.canSubmit(),
+                  showGenUICard(title: "Review Discord draft", summary: lastTaskSummary,
+                      preflightRepeat: false, source: .contextualDraft(runID: activeRunID)) else {
+                islandLabel.stringValue = "No verified Discord draft — use Copy"
+                return
+            }
+            input.stringValue = ""
+            return
+        }
+        if taskRouteMode != .textOnly, pendingCardFollowRequest == nil,
+           !ContextStore.isContinuation(text), isScreenQuestion(text) {
+            islandLabel.stringValue = "Screen reply needs selected context and consent — no task sent"
+            expandIsland(focusInput: true)
+            return
+        }
+        // P0: one in-flight executor. Text-only never probes Agent!, but an
+        // unresolved prior owned action still blocks the new request.
+        let upstream = taskRouteMode == .textOnly ? UpstreamAvailability.unknown : freshUpstreamAvailability()
+        if taskRouteMode != .textOnly { runGate.recoverAgentIdle(upstream) }
+        if !runGate.canSubmit() {
+            agentEventLog("GATE busy phase=\(runGate.phase)")
+            islandLabel.stringValue = runGate.sharedExecutionGate.snapshot.blockMessage
+                ?? (runGate.upstreamUnconfirmed ? "Prior run unconfirmed — review its backend" : "Prior run still executing — Stop first")
+            flashBorder(.systemOrange)
+            return
+        }
+        guard TextTaskPreflight.permits(mode: taskRouteMode, gate: runGate, upstream: upstream) else {
+            islandLabel.stringValue = upstream == .busy
+                ? "Agent! is busy — no task sent"
+                : "Agent! idle state unverified — no task sent"
+            flashBorder(.systemOrange)
+            return
+        }
         // LANE-MANUAL: a new submit supersedes any prior manual flag. If this
         // attempt also hits unsupported AXConfirm, the flag is set again in fail().
         manualSubmit.clear()
-        if let front = NSWorkspace.shared.frontmostApplication,
+        // Snapshot the current target at actual submission, not at Copy or
+        // from a stale previousFrontApp. Revalidate again just before delivery.
+        let explicitCard = pendingCardFollowRequest != nil
+        if let expected = pendingCardFollowRequest, expected != text {
+            pendingCardFollowRequest = nil
+            islandLabel.stringValue = "Follow-up edited — confirm the new text again"
+            expandIsland(focusInput: true)
+            return
+        }
+        let wantsFollow = explicitCard || ContextStore.isContinuation(text)
+        let submittedProjectPin = conversationBoundary.pin
+        let route = wantsFollow
+            ? ContextStore.continuationRoute(prior: conversation?.route, textOnlyMode: taskRouteMode == .textOnly)
+            : contextRoute(for: text)
+        if route == .screen {
+            // No selected-screen consent adapter is wired yet. Keep the
+            // request as editable text; no capture, process, or provider call.
+            islandLabel.stringValue = "Screen reply needs selected context and consent — no task sent"
+            expandIsland(focusInput: true)
+            return
+        }
+        let discordOriginTime = Date()
+        let wasDiscordOrigin = route != .textOnly
+            && DiscordInsert.isDiscordBundle(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        let discordOriginSnapshot = wasDiscordOrigin ? discordDraftTransport.observe() : nil
+        let scope = route.flatMap { observeConversationScope(route: $0, discordSnapshot: discordOriginSnapshot) }
+        let prepared: PreparedFollowContext<LiveConversationScope>?
+        if wantsFollow {
+            guard let route,
+                  let p = ContextStore.prepareFollow(pair: conversation, request: text,
+                      activeRunID: activeRunID, project: conversationBoundary.pin, route: route,
+                      currentScope: scope, explicitCard: explicitCard) else {
+                pendingCardFollowRequest = nil
+                islandLabel.stringValue = "Prior context unverified — no task sent"
+                expandIsland(focusInput: true)
+                return
+            }
+            prepared = p
+        } else {
+            prepared = nil
+        }
+        let submittedLiteral = originalRequestOverride ?? text
+        lastTaskPrompt = submittedLiteral
+        if taskRouteMode != .textOnly,
+           let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousFrontApp = front
+        } else {
+            previousFrontApp = nil
         }
         dismissCallout()
         flashBorder(.systemGreen)
         input.stringValue = ""
-        startThinkingState()
+        startThinkingState(textOnly: taskRouteMode == .textOnly)
+        // Preserve the local prepared permit across the intentional abandon
+        // of the prior run; bind it only to the newly allocated run/generation.
+        activeTaskProjectPin = submittedProjectPin
+        activeConversationOrigin = ActiveConversationOrigin(runID: activeRunID,
+            projectPin: submittedProjectPin, request: submittedLiteral, route: route, scope: scope)
+        followContextDelivery = ContextStore.transferFollow(prepared,
+            newRunID: activeRunID, generation: uiGeneration)
+        // The new run now exists; startThinkingState abandoned prior origin.
+        if wasDiscordOrigin, !activeRunID.isEmpty { discordOriginRunID = activeRunID }
+        if let snap = discordOriginSnapshot, snap.identity.valid, !activeRunID.isEmpty {
+            discordDraftOrigin = DiscordInsert.Origin(runID: activeRunID,
+                                                       capturedAt: discordOriginTime,
+                                                       snapshot: snap)
+        }
         collapseIsland()
         let gen = uiGeneration
         // Producer identity for Agent! delivery. Fail closed if we cannot tag.
@@ -4090,127 +5613,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             return
         }
         let tagged = "[\(identity.tag)] \(text)"
-
-        if tryLocalCommand(text, fromVoice: fromVoice) {
-            // Local commands complete immediately; do not leave a stale thinking timer.
-            guard uiGeneration == gen else { return }
-            stopThinkingState(doneLabel: "Done ✓")
-            scheduleHideCornerHUD(delay: 2.0)
+        guard runGate.beginSubmitting(runTag: identity.tag) else {
+            let reason=runGate.sharedExecutionGate.snapshot.blockMessage ?? "Another owned execution started — no task sent"
+            stopThinkingState(doneLabel:reason,sticky:true)
+            input.stringValue=text
+            expandIsland(focusInput:true)
             return
         }
+        if prepared != nil && followContextDelivery == nil {
+            deliveryBlocked("Could not bind follow-up — no task sent", gen: gen)
+            return
+        }
+        if !isFixtureBuild {
+            beginHistoryCapture(identity: identity, targetBundleID: previousFrontApp?.bundleIdentifier)
+        }
 
-        // Text-only (offline providers): no Agent! dispatch, no AX, no pasteboard RUN tag.
+        // Text-only (per-task provider consent): no Agent! dispatch, no AX, no pasteboard RUN tag.
         // Pill already startRun'd via startThinkingState. Terminal funnels through showGenUICard.
         if taskRouteMode == .textOnly {
+            runGate.selectRoute(.text, tag: identity.tag)
+            runGate.markExecuting(runTag: identity.tag)
+            guard let envelope = consumeFollowContext(request: text, route: .textOnly, gen: gen) else { return }
+            pendingFollowEnvelope = envelope.isEmpty ? nil : envelope
             runTextOnly(text: text, gen: gen)
             return
         }
 
-        if isWebTask(text) {
-            if agentHeld {
-                agentEventLog("HELD suppress web")
-                stopThinkingState(doneLabel: "Held")
-                return
-            }
-            activeIsSpawnedWeb = true
-            let showVisibleChrome = (cfg.visualMode ?? false)
-            speak(showVisibleChrome ? "Opening browser" : "Working in background", rearm: fromVoice)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
-                let p = Process()
-                p.executableURL = self.skydiveWebBin
-                p.arguments = showVisibleChrome ? ["--visible", text] : [text]
-                p.standardOutput = Pipe()
-                p.standardError = Pipe()
-                self.activeWebProcess = p
-                try? p.run()
-                p.waitUntilExit()
-                self.activeWebProcess = nil
-                DispatchQueue.main.async {
-                    // Simultaneous history write and process-exit still present once:
-                    // whichever path fires first consumes the result ID.
-                    guard self.uiGeneration == gen else { return }
-                    if p.terminationStatus != 0 {
-                        agentEventLog("WEB fail exit=\(p.terminationStatus) run=\(self.activeRunID)")
-                        self.stopThinkingState(doneLabel: "Web task failed")
-                        self.scheduleHideCornerHUD(delay: 4.0)
-                        return
-                    }
-                    if self.tryPresentSpawnedWebResult() { return }
-                    // Missing terminal result is not Done. Keep watching.
-                    agentEventLog("WEB exit-no-result run=\(self.activeRunID)")
-                    self.startLingeringTerminalWatch(gen: gen)
-                    self.islandLabel.stringValue = "Waiting for result…"
-                }
-            }
+        if prepared == nil, isWebTask(text) {
+            runGate.selectRoute(.web, tag: identity.tag)
+            deliveryBlocked("Web automation unavailable — no task sent", gen: gen)
             return
         }
 
-        if isScreenQuestion(text) {
-            if agentHeld {
-                agentEventLog("HELD suppress screen-question")
-                stopThinkingState(doneLabel: "Held")
-                return
-            }
-            let screenCtx = captureActiveScreenContext()
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let self else { return }
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: agentTestDir().appendingPathComponent(".local/bin/zai-code").path)
-                p.arguments = ["-p", "fast", "User is looking at their Mac screen and asked: '\(text)'. Screen context:\n\(screenCtx)\nIMPORTANT: If the user asks how to reply/respond to a client, user, or message (Discord, Slack, email, chat), output ONLY the exact ready-to-send reply text itself (natural, concise, calm tone) with NO coaching tips, NO bullet lists of advice, NO quotes, and NO meta commentary. Otherwise give a direct concise answer (max 6 short lines, plain text or simple bullets, NO markdown tables, NO # headings, NO --- dividers)."]
-                let pipe = Pipe()
-                p.standardOutput = pipe
-                p.standardError = Pipe()
-                try? p.run()
-                p.waitUntilExit()
-                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                DispatchQueue.main.async {
-                    // Late callback from a cancelled/superseded run is rejected.
-                    guard self.uiGeneration == gen else {
-                        agentEventLog("STALE screen-callback gen=\(gen)")
-                        return
-                    }
-                    if out.isEmpty {
-                        agentEventLog("SCREEN empty-reply run=\(self.activeRunID)")
-                        self.stopThinkingState(doneLabel: "No reply")
-                        self.scheduleHideCornerHUD(delay: 3.0)
-                        return
-                    }
-                    self.stopThinkingState(doneLabel: "Ready ✓")
-                    self.cornerTodoPanel.orderOut(nil)
-                    let targetApp = self.previousFrontApp?.localizedName ?? "App"
-                    self.showGenUICard(title: "SoloDive · Screen Reply for \(targetApp)", summary: out, preflightRepeat: false, source: .screenReply)
-                }
-            }
+        if route == .screen {
+            runGate.selectRoute(.screen, tag: identity.tag)
+            deliveryBlocked("Screen reply needs selected context and consent — no task sent", gen: gen)
             return
         }
 
         // LANE-MANUAL: no automatic clipboard write on the send path. Delivery is
         // AX value-set. Copy is explicit only (Copy button / copyManualDraft).
 
-        guard let url = findAgentURL() else {
-            agentEventLog("LAUNCH no-url run=\(activeRunID)")
-            stopThinkingState(doneLabel: "Agent! not found")
-            scheduleHideCornerHUD(delay: 3.0)
+        runGate.selectRoute(.agent, tag: identity.tag)
+        guard freshUpstreamAvailability() == .idle else {
+            deliveryBlocked("Agent! idle state unverified — use explicit Open Agent! and review existing tasks; nothing sent", gen: gen)
             return
         }
-        if cfg.autoSubmit && !AXIsProcessTrusted() {
-            promptAccessibilityFix(force: true)
-            startAccessibilitySelfDetect()
-            stopThinkingState(doneLabel: "Fix Setup")
+        guard cfg.autoSubmit else {
+            deliveryBlocked("Auto-submit disabled — no task sent", gen: gen)
             return
         }
-        let shouldSend = cfg.autoSubmit && AXIsProcessTrusted()
-        // P0: background-first. Reuse exact running Agent!. No backend window pop.
-        if let running = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "Agent.app.toddbruss" }) {
-            agentEventLog("LAUNCH reuse pid=\(running.processIdentifier) run=\(activeRunID) send=\(shouldSend)")
-            guard shouldSend else { return }
-            guard FileManager.default.createFile(atPath: Self.deliverFlagPath, contents: nil) else {
-                agentEventLog("DELIVER flag-create-fail")
-                stopThinkingState(doneLabel: "Deliver flag failed")
+        if !AXIsProcessTrusted() {
+            deliveryBlocked("Accessibility unavailable — no task sent", gen: gen)
+            return
+        }
+        let shouldSend = true
+        let plan = CompanionLaunchPolicy.decide(
+            expectedID: CompanionLaunchPolicy.agentID, paths: CompanionLaunchPolicy.agentPaths,
+            running: CompanionLaunchPolicy.observedRunning(), held: agentHeld,
+            intent: .background, bundleIDAt: CompanionLaunchPolicy.bundleID(at:))
+        if case .blocked(let why) = plan {
+            deliveryBlocked("Agent! unavailable: \(why)", gen: gen)
+            return
+        }
+        if case .reuse(let pid, false) = plan {
+            guard let running = NSRunningApplication(processIdentifier: pid) else {
+                deliveryBlocked("Agent! closed", gen: gen)
                 return
             }
-            let runningPID = running.processIdentifier
+            agentEventLog("LAUNCH reuse pid=\(running.processIdentifier) run=\(activeRunID) send=\(shouldSend)")
+            guard shouldSend else { self.deliveryBlocked("Auto-submit disabled — no task sent", gen: gen); return }
+            guard FileManager.default.createFile(atPath: Self.deliverFlagPath, contents: nil) else {
+                agentEventLog("DELIVER flag-create-fail")
+                deliveryBlocked("Deliver flag failed", gen: gen)
+                return
+            }
             var work: DispatchWorkItem?
             work = DispatchWorkItem { [weak self] in
                 guard let self, let w = work, !w.isCancelled else { return }
@@ -4221,23 +5698,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 }
                 guard AXIsProcessTrusted() else {
                     agentEventLog("DELIVER no-ax run=\(self.activeRunID)")
-                    self.promptAccessibilityFix(force: true)
+                    self.deliveryBlocked("Accessibility unavailable", gen: gen)
                     return
                 }
                 guard self.isSystemCriticalFrontmost() == false else {
                     agentEventLog("FOCUS-GUARD reject deliver")
-                    self.stopThinkingState(doneLabel: "Unsafe focus")
+                    self.deliveryBlocked("Unsafe focus", gen: gen)
                     return
                 }
                 // PID must still be the exact Agent! app, not a reused PID.
-                guard let app = NSRunningApplication(processIdentifier: running.processIdentifier),
-                      app.bundleIdentifier == "Agent.app.toddbruss" else {
+                guard CompanionLaunchPolicy.verifiedRunning(
+                    expectedID: CompanionLaunchPolicy.agentID, pid: running.processIdentifier,
+                    running: CompanionLaunchPolicy.observedRunning(), held: self.agentHeld) else {
                     agentEventLog("DELIVER pid-gone-or-reused \(running.processIdentifier) run=\(self.activeRunID)")
-                    self.stopThinkingState(doneLabel: "Agent! closed")
+                    self.deliveryBlocked("Agent! closed", gen: gen)
                     return
                 }
                 agentEventLog("DELIVER dispatch pid=\(running.processIdentifier) run=\(self.activeRunID)")
-                self.deliverToAgentWindow(pid: running.processIdentifier, text: tagged, gen: gen)
+                guard let envelope = self.consumeFollowContext(request: text, route: .agent, gen: gen) else { return }
+                let outgoing = envelope.isEmpty ? tagged : tagged + "\n" + envelope
+                self.deliverToAgentWindow(pid: running.processIdentifier, text: outgoing, gen: gen)
             }
             self.pendingDeliverWork?.cancel()
             self.pendingDeliverWork = work
@@ -4246,77 +5726,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             }
             return
         }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false  // P0: background-first launch. No backend window pop.
-        if agentHeld {
-            agentLaunchCount += 1
-            agentDispatchCount += 1
-            agentEventLog("HELD suppress dispatch")
-            DispatchQueue.main.async { self.stopThinkingState(doneLabel: "Held") }
-            return
-        }
-        NSWorkspace.shared.openApplication(at: url, configuration: config) { [weak self] running, error in
-            guard let self else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                guard self.uiGeneration == gen else {
-                    agentEventLog("STALE launch-callback gen=\(gen)")
-                    return
-                }
-                if let error {
-                    agentEventLog("LAUNCH fail \(error.localizedDescription) run=\(self.activeRunID)")
-                    self.stopThinkingState(doneLabel: "Launch failed")
-                    self.scheduleHideCornerHUD(delay: 4.0)
-                    return
-                }
-                guard let pid = running?.processIdentifier, pid > 0 else {
-                    agentEventLog("LAUNCH no-pid run=\(self.activeRunID)")
-                    self.stopThinkingState(doneLabel: "Launch failed")
-                    self.scheduleHideCornerHUD(delay: 4.0)
-                    return
-                }
-                agentEventLog("LAUNCH ok pid=\(pid) run=\(self.activeRunID) send=\(shouldSend)")
-                guard shouldSend else { return }
-                let launchedPID = pid
-                guard FileManager.default.createFile(atPath: Self.deliverFlagPath, contents: nil) else {
-                    agentEventLog("DELIVER flag-create-fail")
-                    stopThinkingState(doneLabel: "Deliver flag failed")
-                    return
-                }
-                var work: DispatchWorkItem?
-                work = DispatchWorkItem { [weak self] in
-                    guard let self, let w = work, !w.isCancelled else { return }
-                    defer { try? FileManager.default.removeItem(atPath: Self.deliverFlagPath) }
-                    guard self.uiGeneration == gen, !self.activeRunID.isEmpty else {
-                        agentEventLog("DELIVER cancelled gen=\(gen)")
-                        return
-                    }
-                    guard AXIsProcessTrusted() else {
-                        agentEventLog("DELIVER no-ax run=\(self.activeRunID)")
-                        self.promptAccessibilityFix(force: true)
-                        return
-                    }
-                    guard self.isSystemCriticalFrontmost() == false else {
-                        agentEventLog("FOCUS-GUARD reject deliver")
-                        self.stopThinkingState(doneLabel: "Unsafe focus")
-                        return
-                    }
-                    guard let app = NSRunningApplication(processIdentifier: launchedPID),
-                          app.bundleIdentifier == "Agent.app.toddbruss" else {
-                        agentEventLog("DELIVER pid-gone-or-reused \(launchedPID) run=\(self.activeRunID)")
-                        self.stopThinkingState(doneLabel: "Agent! closed")
-                        return
-                    }
-                    agentEventLog("DELIVER dispatch pid=\(launchedPID) run=\(self.activeRunID)")
-                    self.deliverToAgentWindow(pid: launchedPID, text: tagged, gen: gen)
-                }
-                self.pendingDeliverWork?.cancel()
-                self.pendingDeliverWork = work
-                if let w = work {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: w)
-                }
-            }
-        }
+        // No automatic cold launch. Even if the backend closes between
+        // the idle check and plan, don't start it and resume saved AutoPilot.
+        deliveryBlocked("Agent! closed or unavailable — no task sent", gen: gen)
     }
 
     /// Text-only offline task path. startThinkingState already armed the pill
@@ -4332,22 +5744,106 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
         // A new submit supersedes any in-flight text-only work.
         textOnlyEngine?.cancel()
-        let engine = TextOnlyTaskEngine()
-        engine.fakeDelaySeconds = 0.15
-        // Opt-in offline routing if the store has an explicit main/fallback chain.
-        // Otherwise local fake "text-only ok". Still no URLSession, no Agent!.
-        if let w = RouteWire.textOnlyRuntime() {
-            engine.attach(w)
-        } else {
-            engine.store = nil
-            engine.transport = OfflineTransport()
+        guard let runTag = activeIdentity?.tag else {
+            deliveryBlocked("No run identity", gen: gen)
+            return
         }
+        let engine = TextOnlyTaskEngine()
         textOnlyEngine = engine
+        let basePrompt: String
+        if let env = pendingFollowEnvelope {
+            basePrompt = text + "\n" + env
+            pendingFollowEnvelope = nil
+            agentEventLog("FOLLOWUP consume-textonly run=\(runID)")
+        } else {
+            basePrompt = text
+        }
+        // Per-task exact destinations, model order, text and budget consent.
+        // The selection toggle is NOT authorization and never yields fake OK.
+        let providerStore = providerStoreForSettings()
+        let scoped = providerStore.load() ? ProviderRunDraft.prepare(providerStore.store) : nil
+        let localDraft = localContextSlot.take()
+        var contextPreview: ContextProviderPreview?
+        var candidatePrompt = basePrompt
+        if let localDraft {
+            guard let scoped, let taskID=UUID(uuidString:runID),
+                  localContextSlot.isCurrent(localDraft.scopeID) else {
+                deliveryBlocked("Selected context expired or no provider configured — nothing sent", gen:gen)
+                return
+            }
+            do {
+                let preview=try ContextProviderPreview(localDraft:localDraft,basePrompt:basePrompt,providerDraft:scoped,
+                    projectID:localDraft.scopeID,runID:taskID)
+                contextPreview=preview;candidatePrompt=preview.exactPrompt
+            } catch {
+                deliveryBlocked("Selected context exceeds budget or changed — nothing sent", gen:gen)
+                return
+            }
+        }
+        let authorized = scoped.flatMap { ProviderRunConsentUI.ask(draft: $0, prompt: candidatePrompt) }
+        // A Stop while the modal is open has no worker return; settle that exact
+        // run as cancelled before transmission. Never launch after generation change.
+        guard uiGeneration == gen, activeRunID == runID else {
+            contextPreview?.discard()
+            if runGate.activeRunTag == runTag, case .cancelRequested = runGate.phase {
+                _ = settleHistoryCancellation(tag: runTag, confirmed: true)
+                stopThinkingState(doneLabel: "Cancelled before request", sticky: true)
+            }
+            return
+        }
+        guard !agentHeld else {
+            contextPreview?.discard()
+            deliveryBlocked("Held before provider request", gen: gen)
+            return
+        }
+        guard conversationBoundary.matches(activeTaskProjectPin) else {
+            contextPreview?.discard()
+            deliveryBlocked("Project/session changed before provider request — nothing sent", gen: gen)
+            return
+        }
+        let outgoingPrompt: String
+        if let preview=contextPreview {
+            guard let authorized, let localDraft, let taskID=UUID(uuidString:runID),
+                  localContextSlot.isCurrent(localDraft.scopeID) else {
+                preview.discard()
+                deliveryBlocked("Context not authorized — nothing sent", gen:gen)
+                return
+            }
+            do {
+                outgoingPrompt=try preview.consume(consent:authorized,currentProject:localDraft.scopeID,
+                    currentRun:taskID,stillAuthorized:!agentHeld && taskRouteMode == .textOnly)
+            } catch {
+                deliveryBlocked("Context approval expired or changed — nothing sent", gen:gen)
+                return
+            }
+        } else { outgoingPrompt=candidatePrompt }
+        if let authorized {
+            runGate.noteProviderConsentAccepted(tag: runTag)
+            engine.attachAuthorized(AuthorizedProviderRun.production(consent: authorized, storeURL: providerStore.url))
+        }
         agentEventLog("TEXTONLY start run=\(runID) gen=\(gen) swarm=\(engine.swarmMode.rawValue)")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let outcome = engine.runOnce(prompt: text)
+            let outcome = authorized != nil ? engine.runOnce(prompt: outgoingPrompt)
+                : TextOnlyOutcome(blocked: scoped == nil
+                    ? "Configure a primary provider and fallback chain, allow external text requests, then re-enter keys for their exact endpoints."
+                    : "No provider request authorized.", route: "authorized-provider")
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if engine.providerRequestAttempted {
+                    self.runGate.noteProviderAttemptObserved(tag: runTag)
+                }
+                if self.runGate.activeRunTag == runTag,
+                   case .cancelRequested = self.runGate.phase {
+                    // Exact worker returned; no further request can start.
+                    // It cannot prove cancellation of a request already sent to a provider.
+                    let uncertain = engine.providerRequestAttempted || outcome.remoteOutcomeUncertain
+                    guard self.settleHistoryCancellation(tag: runTag, confirmed: !uncertain,
+                        reason: uncertain ? "Provider may have processed or charged request" : "") else { return }
+                    if uncertain { self.runGate.resolveTextWorkerExit(tag: runTag) }
+                    self.stopThinkingState(doneLabel: uncertain
+                        ? "Stopped locally — provider outcome unconfirmed" : "Cancelled before request", sticky: true)
+                    return
+                }
                 // Stale / superseded / stopped run never presents.
                 guard self.uiGeneration == gen, self.activeRunID == runID else {
                     agentEventLog("TEXTONLY stale run=\(runID) gen=\(gen)")
@@ -4355,10 +5851,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                 }
                 if outcome.cancelled {
                     agentEventLog("TEXTONLY cancelled run=\(runID)")
+                    if let tag = self.activeIdentity?.tag, self.runGate.activeRunTag == tag {
+                        self.runGate.markCancelRequested()
+                        let uncertain = outcome.remoteOutcomeUncertain || engine.providerRequestAttempted
+                        _ = self.settleHistoryCancellation(tag: tag, confirmed: !uncertain,
+                            reason: uncertain ? "Provider may have processed or charged request" : "")
+                        if uncertain { self.runGate.resolveTextWorkerExit(tag: tag) }
+                    }
+                    self.stopThinkingState(doneLabel: outcome.remoteOutcomeUncertain
+                        ? "Stopped locally — provider outcome unconfirmed" : "Cancelled before request")
                     return
                 }
                 let ok = outcome.ok
-                let summary = ok ? outcome.text : (outcome.blocked ?? "text-only failed")
+                if let tag = self.activeIdentity?.tag {
+                    guard self.settleRun(tag: tag, generation: gen, success: ok,
+                        reason: outcome.blocked ?? "text-only failed", uncertain: outcome.remoteOutcomeUncertain) else { return }
+                    if outcome.remoteOutcomeUncertain { self.runGate.resolveTextWorkerExit(tag: tag) }
+                }
+                let summary = ok ? (outcome.routeNote.map { $0 + "\n\n" } ?? "") + outcome.text
+                    : (outcome.blocked ?? "text-only failed")
+                        + (outcome.remoteOutcomeUncertain ? "\nRemote outcome or charges may be unknown. No replay." : "")
                 let title = ok ? "SoloDive · Text-only reply" : "SoloDive · Text-only blocked"
                 let presented = self.showGenUICard(
                     title: title,
@@ -4367,10 +5879,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                     source: .terminal(
                         entryID: TextOnlyTaskEngine.resultID(runID: runID),
                         runID: runID
-                    )
+                    ),
+                    verifiedContextSuccess: ok && authorized != nil
+                        && engine.providerRequestAttempted && !outcome.remoteOutcomeUncertain
+                        && ["authorized-provider", "authorized-advisory"].contains(outcome.route)
                 )
                 agentEventLog("TEXTONLY present=\(presented) ok=\(ok) run=\(runID) route=\(outcome.route)")
-                self.stopThinkingState(doneLabel: ok ? "Done ✓" : "Blocked")
+                self.stopThinkingState(doneLabel: ok ? "Done ✓" : (outcome.remoteOutcomeUncertain
+                    ? "Provider outcome unconfirmed" : "Blocked"))
                 self.scheduleHideCornerHUD(delay: 4.0)
             }
         }
@@ -4398,6 +5914,54 @@ extension AppDelegate {
         return false
     }
     var qaHotKeysRegistered: Bool { hotKeyToggleRef != nil || hotKeyMicRef != nil }
+
+    // History integration tests use the same production capture and settlement
+    // helpers with an injected temporary store; no startup, AX or UI is invoked.
+    func qaHistoryCapture(identity: RunIdentity, scope: HistoryMemoryScope) throws {
+        selectConversationHistoryScope(scope)
+        try localHistory.setEnabled(true, scope: scope)
+        activeRunID = identity.runID
+        activeIdentity = identity
+        beginHistoryCapture(identity: identity, targetBundleID: "fixture.app")
+    }
+    func qaHistoryRecords(scope: HistoryMemoryScope) -> [HistoryRecord] {
+        localHistory.records(scope: scope)
+    }
+    func qaAbandonHistoryForStop(tag: String) {
+        abandonActiveRun(reason: "stop", preservingHistoryTag: tag)
+    }
+
+
+    // Synthetic context-scope checks use the same selection invalidation as
+    // the History Manager; no renderer, clipboard, AX, task or provider calls.
+    func qaSelectConversationScope(_ scope: HistoryMemoryScope?) {
+        selectConversationHistoryScope(scope)
+    }
+    var qaConversationPin: String { conversationBoundary.pin }
+    var qaActiveProjectMatches: Bool { conversationBoundary.matches(activeTaskProjectPin) }
+    func qaPrimeConversationScope(runID: String) {
+        activeTaskProjectPin = conversationBoundary.pin
+        activeConversationOrigin = ActiveConversationOrigin(runID:runID,
+            projectPin:conversationBoundary.pin,request:"fixture request",route:.textOnly,scope:.textOnly)
+        conversation = ScopedConversation(context:ConversationContext(runID:runID,prompt:"fixture request",
+            result:"fixture answer",project:conversationBoundary.pin),scope:.textOnly,route:.textOnly)
+        pendingCardFollowRequest = "continue"
+        pendingFollowEnvelope = "fixture prior envelope"
+        currentFreshRequest = "fixture request"
+        scopedRecentPrompts = ["fixture request"]
+        followContextDelivery = ContextStore.transferFollow(
+            ContextStore.prepareFollow(pair:conversation, request:"continue",activeRunID:runID,
+                project:conversationBoundary.pin,route:.textOnly,currentScope:.textOnly,explicitCard:true),
+            newRunID:UUID().uuidString,generation:uiGeneration)
+        discordOriginRunID = runID
+    }
+    var qaPriorScopeStatePresent: Bool {
+        conversation != nil || activeConversationOrigin != nil || pendingCardFollowRequest != nil ||
+            followContextDelivery != nil || pendingFollowEnvelope != nil || currentFreshRequest != nil ||
+            discordDraftOrigin != nil || discordOriginRunID != nil || !scopedRecentPrompts.isEmpty
+    }
+    func qaScopedContextSelectionID() -> UUID { localContextSlot.beginSelection() }
+    func qaContextSelectionCurrent(_ id:UUID) -> Bool { localContextSlot.isCurrent(id) }
 
     // LANE-B observation only. Same-file private access. No production behavior.
     var e2eUiGeneration: Int { uiGeneration }

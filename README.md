@@ -22,66 +22,96 @@
 
 ## A little more alive, a little less in the way
 
-<div align="center">
-  <img src="docs/images/vis2-dark-summary.png" width="420" alt="Dark SoloDive completion bubble, with Fresh, Copy and Accept">
-  <img src="docs/images/vis2-light-summary.png" width="420" alt="Light SoloDive completion bubble">
-  <br>
-  <sub>Actual native renderer output using synthetic QA data. Not a promise of all live behavior.</sub>
-</div>
+A calm, macOS-native notch companion with a compact pill, a readable completion card,
+inline follow-ups and quiet task controls. The interface is intended to feel native
+rather than like a second desktop. It is not a substitute for verifying an action.
 
-- **One interface.** A compact native notch surface, a readable completion card and inline follow-ups without duplicate reply panels.
-- **Thoughtful interaction.** Native glass treatment, quiet actions, restrained motion, accessibility and Reduce Motion support.
-- **Real work, not simulated progress.** The companion routes tasks through the separately installed Agent! app, with a run-tagged result correlation path.
-- **Control stays with you.** User-directed permissions, Stop, target verification and fail-closed handling for uncertain submissions.
-- **Provider flexibility.** Provider settings, main model, ordered fallback and an advisory swarm design are under active development. Mock routing is not live-provider evidence.
+### What the next development preview includes
+
+The features below describe the implementation in this source candidate; they do not
+certify live compatibility, permissions or provider behavior.
+
+| Feature | Available in the candidate | Important limit |
+|---|---|---|
+| Native Bubble | One correlated completion surface, inline follow-up, Fresh, Copy, Accept, semantic light/dark and Reduce Motion | Device notch, glass, keyboard and accessibility behavior require live QA |
+| Reviewed app opening | Literal request to open an installed app with an exact app review and one local dispatch | Not a general desktop executor; ambiguous targets or outcomes block |
+| AI Providers | Add providers and models, choose a primary, reorder same- and cross-provider fallbacks, separate credentials in Keychain | Configuration and enabled state do not authorize a live request |
+| Text-only and advisory comparison | Explicit per-task review of the full outgoing prompt, HTTPS recipients, estimated limits and optional independent advisory roles | No desktop tools or automatic execution; live services are not certified |
+| Follow-up and drafts | Bounded verified prior conversation, explicit scope; Discord composer prefill only after fresh thread/field checks | No Send; if target or draft is uncertain, use manual Copy |
+| Selected Context | Select typed/pasted text or a local text file; preview, redact and attach once to a separately reviewed text task | No automatic clipboard/screen/folder collection; window and region capture not available |
+| Task History and Memory | Opt-in local, project/session-scoped records, reviewed notes, editable learning candidates and recall preview | No hidden training, cloud sync, raw transcript import or autonomous skill execution |
+| MCP Manager | Manage local native stdio and HTTPS configurations; review exact connection, discover tools and separately review allow-listed read-only calls | No arbitrary mutation; local native executables are not sandboxed; trust the exact executable |
+| Teach and Timeline | Reviewed focused-field outline and local task receipts; prepare a new request and request Stop where supported | No clicks or typing in Teach; observations do not prove backend cancellation |
+| Workflow Recipes | Local project templates; create, edit, reorder, review, import and export | New runs are review-only previews, not saved permissions or automatic replay |
 
 ## SoloDive vs Agent!
 
 | | Original [Agent!](https://github.com/AgentiLoop/Agent) | SoloDive |
 |---|---|---|
-| ⚙️ Role | Autonomous Mac agent and execution harness | Independent native companion for that harness |
+| ⚙️ Role | Autonomous Mac agent and execution harness | Independent native companion with limited native routes |
 | 🪟 Experience | Main agent app and its own workflow | Compact notch bubble and optional cursor feedback |
-| 💬 Conversation | Agent! provides the actual agent responses | One presentation surface for correlated replies, follow-ups, Fresh, Copy and Accept |
-| 🧭 Task execution | Upstream tools and providers | Uses Agent!; does not replace or reimplement all of its tools |
-| 🎛️ Workflow | Full upstream application | Bubble-first interface; keeping the backend window in the background is a release validation gate |
-| 🎨 UI | Upstream interface and assets | SoloDive's own Descending Aperture icon and AppKit glass treatment |
-| 🔐 Permissions | Upstream's own permission model | Companion's target/focus checks, run identity and Stop; normal macOS approval remains required |
-| 🧩 Distribution | Official separately licensed Agent! releases | Companion source/build files here; no upstream executable redistributed |
-| 📦 Status | Upstream app release | Development preview with a documented verification ledger |
-
-<div align="center">
-  <img src="docs/images/vis2-light-send-arrow.png" width="420" alt="Follow-up field with inline send arrow">
-  <br><sub>Inline follow-up with one primary action.</sub>
-</div>
+| 💬 Conversation | Agent! provides its own agent responses | Correlated reply presentation and scoped follow-ups |
+| 🧭 Task execution | Upstream tools and providers | Reviewed local app opening and separate text-only requests; general Agent! submission is gated |
+| 🎛️ Workflow | Full upstream application | Bubble-first interface; automatic background backend execution is not certified |
+| 🧠 Context | Upstream's own context system | Explicit selected context, local history, reviewed memory and reusable templates |
+| 🧩 Integrations | Upstream's tools and integrations | Independent provider configuration and narrowly reviewed MCP manager |
+| 🎨 UI | Upstream interface and assets | SoloDive's own Descending Aperture icon and native AppKit presentation |
+| 🔐 Permissions | Upstream's own permission model | Exact scope, fresh validation, run identity and truthful Stop; macOS consent stays with the user |
+| 📦 Distribution | Official separately licensed Agent! releases | Self-contained companion source/build files here; no upstream executable redistributed |
+| 🧪 Status | Upstream app release | Development preview; the feature table is not a claim about every upstream capability |
 
 ## Release status
 
-**0.2.0 development preview — December 2026.**
+**Next development preview — release verification pending.** This is not a production
+release announcement. An earlier installed companion successfully submitted a
+user-authorized Firefox launch through Agent! and displayed one correlated result.
+That observation is historical, not proof for the newer candidate or for any specific
+model.
 
-- Observed in the earlier installed build: a user-submitted Firefox launch reached Agent! via Accessibility confirmation and returned one correlated completion card.
-- Native preview and isolated visual/logic tests have run on Apple silicon; this repository snapshot is a distinct build. See [QA status](docs/QA.md) for exactly what was rerun.
-- A background-first delivery fix is being developed; no claim is made that the backend window never appears until real cold/warm integration is validated.
-- Live multi-provider routing, fallback, swarm, all app coverage, continuous voice and actual portability beyond the tested machine are not certified.
-- Development with **Z.AI GLM-5.3-FLASH via ZCode**. The earlier live smoke test demonstrates the companion integration, not certification of any specific model or an endorsement.
-- Conversation continuity, contextual draft insertion and optional local memory are under active development; the current preview is not a claim that those features are complete.
+Development with **Z.AI GLM-5.3-FLASH via ZCode**.
+
+The current upstream public interface does not provide a documented, authenticated
+per-task submit/status/cancel contract proving global queue idleness and safe
+cancellation. The newer companion therefore refuses unproven Agent! dispatch rather
+than guessing a target, synthesizing global keystrokes or automatically retrying an
+uncertain action. [Upstream boundary](docs/UPSTREAM-CAPABILITY-AUDIT.md). A manual
+draft may be copied for user-directed use in Agent!; that is not a verified companion
+execution. Local reviewed app opening and explicit text-only requests are distinct routes.
+
+Native rendering and isolated logic/transport tests have run on Apple silicon. The
+exact commit, complete test run, signed archive checksums and release verification
+will be recorded only when pinned. See [QA status](docs/QA.md). No broad device
+coverage, live provider/swarm/MCP certification, notarization or universal Mac app
+control is claimed. Normal permissions and user review remain required.
 
 ## Quick start
 
-**Prerequisites:** Apple silicon Mac, the tested macOS 27.4 development environment (other versions unverified), Xcode or Command Line Tools with a matching SDK, and a working separate installation of Agent!.
+**Prerequisites:** Apple silicon Mac, the tested macOS 27.4 development environment
+(other versions unverified), Xcode or Command Line Tools with a matching SDK,
+and a separately installed Agent! runtime required by the current installer.
 
-1. Install Agent! using its own official [v1.1.112.312 release](https://github.com/AgentiLoop/Agent/releases/tag/v1.1.112.312) and follow its independent license and setup instructions. Do not install an unfamiliar repackaged backend.
+1. Install Agent! using its own official [v1.1.112.312 release](https://github.com/AgentiLoop/Agent/releases/tag/v1.1.112.312) and follow its independent license and setup instructions. Do not use an unfamiliar repackaged backend.
 2. Clone this companion repository and run:
 
    ```sh
    ./scripts/build.sh
+   ./scripts/test.sh
    ```
 
-   The build compiles only companion source, creates two complete app bundles and a checksum file in a new `dist/build-*` folder. It does **not** install or launch either app.
-3. See [Installation and permissions](docs/INSTALL.md) for safe installation, startup, backup and rollback instructions. The bundle filenames currently match the upstream integration contract.
-4. Choose a supported provider in the upstream Agent! interface and configure it directly through the upstream product. Keep credentials out of this repository. Do not assume local routing is live.
-5. Opt in to OS permissions via the normal macOS settings prompts only. Never bypass Gatekeeper or TCC. Start with a harmless request.
+   The build creates two complete companion app bundles, ZIPs and checksums
+   in a new `dist/build-*` folder. Neither command installs or launches a production app.
+3. Read [Installation and permissions](docs/INSTALL.md) for installation, startup and rollback. The bundle filenames are compatibility contracts.
+4. Open SoloDive yourself. If the app is held, resolve the safety concern rather than bypassing it. Grant only the macOS permissions you choose through normal system prompts.
+5. For a harmless local action, request a literal installed-app open and review the exact target. For text-only use, select **Text-only (ask before AI providers)** in the menu, configure **Providers & Advisory Comparison**, and separately review any request before external connection. Keep credentials out of source, logs and fixtures.
 
-**Packaging scope:** everything needed to build the SoloDive companion is in this repo; Agent! is an external runtime prerequisite. The separately installed optional local commands `skydive-web` and `zai-code` are not bundled. A feature that needs either helper is unavailable without that independently provisioned helper.
+General upstream Agent! execution is not an available safe route when its task state
+cannot be proven. Do not attempt to clear unknown activity or disable safeguards to
+make it run.
+
+**Packaging scope:** everything needed to build the SoloDive companion is in this
+repo; Agent! is an external runtime prerequisite of the current installer. Optional
+local helpers such as `skydive-web` and `zai-code` are not bundled. Missing helpers
+are not permission to download or execute unreviewed code.
 
 ## Development
 

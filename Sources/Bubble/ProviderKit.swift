@@ -208,12 +208,21 @@ final class ProviderStore {
             store.mainModel = nil
         }
         secrets.delete(account: keyAccount(id))
+        secrets.delete(account: Self.endpointBindingAccount(id))
         save()
     }
 
     func setKey(_ secret: String, for id: String) -> Bool {
         guard !secret.isEmpty else { return false }
-        let ok = secrets.set(secret, account: keyAccount(id))
+        // Invalidate the live binding before replacing a credential. A legacy
+        // unbound key remains available only to offline fixtures. A changed
+        // endpoint requires an explicit re-entry, never silent key reuse.
+        guard secrets.set("unbound", account: Self.endpointBindingAccount(id)) else { return false }
+        let keySaved = secrets.set(secret, account: keyAccount(id))
+        var ok = keySaved
+        if keySaved, let endpoint = profile(id)?.endpoint, EndpointPolicy.parse(endpoint) != nil {
+            ok = secrets.set(endpoint, account: Self.endpointBindingAccount(id))
+        }
         if ok {
             if let i = store.profiles.firstIndex(where: { $0.id == id }) {
                 store.profiles[i].needsKey = false
@@ -229,6 +238,21 @@ final class ProviderStore {
 
     func keyAccount(_ id: String) -> String {
         "provider.\(id)"
+    }
+
+    // The live runner checks this alongside the provider-specific key account.
+    // Binding metadata lives in Keychain, not editable profile JSON. The exact
+    // approved endpoint is deliberately not normalized for key reuse.
+    static func endpointBindingAccount(_ id: String) -> String {
+        "provider-binding.\(id)"
+    }
+
+    static func endpointBoundKey(secrets: SecretStore, id: String, endpoint: String) -> String? {
+        guard EndpointPolicy.parse(endpoint) != nil,
+              secrets.get(account: endpointBindingAccount(id)) == endpoint,
+              let k = secrets.get(account: "provider.\(id)"), !k.isEmpty,
+              secrets.get(account: endpointBindingAccount(id)) == endpoint else { return nil }
+        return k
     }
 
     func setFallbacks(_ pairs: [RoutePair]) {

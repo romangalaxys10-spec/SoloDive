@@ -12,7 +12,7 @@ import AppKit
 ///   opt-in are shown together. Revocation (opt-in off, disable, key delete)
 ///   marks the route not-ready on the next store-backed evaluation.
 /// - Connection test is an explicitly disabled button: "live test disabled".
-/// - Swarm copy: "Compare suggestions without automatically launching parallel paid calls."
+/// - Swarm copy: "Optional per-run comparison of explicitly configured models; advisory only."
 /// - Add/Edit/Remove still use the existing ProviderStore commands.
 final class ProviderSettingsWindowController: NSWindowController {
     var store: ProviderStore
@@ -39,10 +39,10 @@ final class ProviderSettingsWindowController: NSWindowController {
     /// Optional injected runtime. When nil, the window shows the static honest status.
     var runtime: SoloDiveRuntime?
 
-    static let swarmCopy = "Compare suggestions without automatically launching parallel paid calls."
+    static let swarmCopy = "Optional per-run comparison of explicitly configured models; advisory only."
     static let liveTestTitle = "live test disabled"
     static let checkboxNote =
-        "Checkbox is not consent. Show endpoint, model, data sent, per-run cost, opt-in. "
+        "Each text-only task asks for exact destinations, estimated USD limits and confirmation. "
         + "Revocation marks the route not-ready immediately."
 
     init(store: ProviderStore, agentSnap: AgentRuntimeSnapshot) {
@@ -229,16 +229,16 @@ final class ProviderSettingsWindowController: NSWindowController {
         modelField.setAccessibilityLabel("Provider models")
         cv.addSubview(modelField)
         keyField = NSSecureTextField(frame: NSRect(x: 182, y: 266, width: 194, height: 22))
-        keyField.placeholderString = "key (Keychain, not migrated from legacy)"
+        keyField.placeholderString = "key (re-enter on endpoint change)"
         keyField.setAccessibilityLabel("Provider key")
         cv.addSubview(keyField)
-        paidCheck = NSButton(checkboxWithTitle: "Opt in to paid fallback", target: self, action: #selector(saveEdit))
+        paidCheck = NSButton(checkboxWithTitle: "Opt in to paid text requests", target: self, action: #selector(saveEdit))
         paidCheck.frame = NSRect(x: 16, y: 240, width: 180, height: 18)
-        paidCheck.setAccessibilityLabel("Opt in to paid fallback")
+        paidCheck.setAccessibilityLabel("Opt in to paid text requests")
         cv.addSubview(paidCheck)
-        extCheck = NSButton(checkboxWithTitle: "Opt in to external endpoint fallback", target: self, action: #selector(saveEdit))
+        extCheck = NSButton(checkboxWithTitle: "Opt in to external text requests", target: self, action: #selector(saveEdit))
         extCheck.frame = NSRect(x: 200, y: 240, width: 240, height: 18)
-        extCheck.setAccessibilityLabel("Opt in to external endpoint fallback")
+        extCheck.setAccessibilityLabel("Opt in to external text requests")
         cv.addSubview(extCheck)
         let keyBtn = NSButton(title: "Save key + profile", target: self, action: #selector(saveEdit))
         keyBtn.frame = NSRect(x: 16, y: 214, width: 160, height: 24)
@@ -300,7 +300,7 @@ final class ProviderSettingsWindowController: NSWindowController {
         integrationField.setAccessibilityLabel("Integration status")
         cv.addSubview(integrationField)
 
-        let note = NSTextField(labelWithString: "No real keys. No network. No spend. Per-run cap only, not monthly.")
+        let note = NSTextField(labelWithString: "Text-only menu asks before each run. Provider billing can exceed estimates.")
         note.frame = NSRect(x: 16, y: 28, width: 744, height: 16)
         note.font = .systemFont(ofSize: 10)
         note.textColor = .secondaryLabelColor
@@ -331,7 +331,9 @@ final class ProviderSettingsWindowController: NSWindowController {
         let snap = AgentRuntimeAdapter.snapshot()
         agentField.stringValue = "Agent! runtime: \(snap.zAIModel ?? "—")  \(snap.reason)  blocked=\(snap.blocked)"
         statusField.stringValue = "Keys in Keychain. Legacy apiKey not migrated. Agent! write blocked. v\(store.store.version)"
-        integrationField.stringValue = SoloDiveRuntime.statusText(for: runtime)
+        integrationField.stringValue = runtime == nil
+            ? "Configured text providers ask before sending; Agent! control routing unchanged."
+            : SoloDiveRuntime.statusText(for: runtime)
         swarmField.stringValue = "Swarm: " + Self.swarmCopy
         chainField.stringValue = "chain: " + ProviderReadiness.groupedChainSummary(store.store.fallbacks, store: store)
         liveTestButton.title = Self.liveTestTitle
@@ -370,24 +372,12 @@ final class ProviderSettingsWindowController: NSWindowController {
             return
         }
         let model = p.defaultModel ?? p.models.first ?? "—"
-        let approved = store.isApproved(endpoint: p.endpoint, model: model)
-        let cost: String
-        if approved, let a = store.store.approved.first(where: { $0.model == model && $0.endpoint == p.endpoint }) {
-            cost = String(format: "$%.4f per run", a.costPerCall)
-        } else if approved {
-            cost = "approved (cost on another exact pair)"
-        } else {
-            cost = "unapproved (route refused)"
-        }
-        let ready = readiness(forProfileID: id)?.columnText ?? "—"
         consentField.stringValue = [
             "endpoint: \(p.endpoint)",
             "model: \(model)",
-            "data sent: prompt text and run settings for this model; no files unless attached; key stays in Keychain and is never logged",
-            "per-run cost: \(cost)",
-            "opt-in paid=\(p.paidOptIn) external=\(p.externalOptIn) enabled=\(p.enabled)",
-            "readiness: \(ready)",
-            Self.checkboxNote,
+            "Text-only: each task asks before sending exact text and budget.",
+            "External enabled: \(p.externalOptIn) · Paid enabled: \(p.paidOptIn)",
+            "Re-enter older keys or keys after an endpoint edit.",
         ].joined(separator: "\n")
     }
 

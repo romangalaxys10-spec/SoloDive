@@ -42,6 +42,16 @@ func decideTaskPath(mode: TaskRouteMode, agentHeld: Bool, fixtureBuild: Bool) ->
     return .agentLaunch
 }
 
+/// Text-only tasks need no desktop executor authority, but still require
+/// a clear local single-flight gate and explicit per-run provider consent.
+enum TextTaskPreflight {
+    static func permits(mode: TaskRouteMode, gate: RunGate, upstream: UpstreamAvailability) -> Bool {
+        guard gate.canSubmit() else { return false }
+        // Never automatically cold-launch Agent!; persisted AutoPilot can resume.
+        return mode == .textOnly || upstream == .idle
+    }
+}
+
 /// Small durable toggle. Default .agent. Missing/corrupt/hostile file is .agent.
 enum TaskRouteStore {
     private struct Payload: Codable {
@@ -79,6 +89,10 @@ struct TextOnlyOutcome: Equatable {
     var toolWriteCount: Int = 0
     /// "fake" | "offline" | "swarm" | "cancelled"
     var route: String = ""
+    var routeNote: String? = nil
+    // Local worker stopped, but in-flight provider request may have been
+    // processed/charged. Never claim upstream cancellation from local exit.
+    var remoteOutcomeUncertain: Bool = false
 }
 
 /// One text-only run engine. Create a fresh instance per Bubble run so Stop
@@ -104,6 +118,17 @@ final class TextOnlyTaskEngine {
     private var _cancelled = false
     private var _refusedWrites = 0
     private var runtime: SoloDiveRuntime?
+    private var authorizedProviderRun: AuthorizedProviderRun?
+
+    /// Set only after the foreground one-task consent UI accepts. Same entry
+    /// used by isolated URLProtocol tests. Never persists authorization.
+    func attachAuthorized(_ run: AuthorizedProviderRun) {
+        lock.lock()
+        authorizedProviderRun = run
+        let stopped = _cancelled
+        lock.unlock()
+        if stopped { run.cancel() }
+    }
 
     static func resultID(runID: String) -> String {
         "textonly-\(runID)"
@@ -114,6 +139,11 @@ final class TextOnlyTaskEngine {
         return _cancelled
     }
 
+    var providerRequestAttempted: Bool {
+        lock.lock(); let authorized = authorizedProviderRun; lock.unlock()
+        return authorized?.providerRequestAttempted ?? false
+    }
+
     var refusedWriteCount: Int {
         lock.lock(); defer { lock.unlock() }
         return _refusedWrites
@@ -122,7 +152,9 @@ final class TextOnlyTaskEngine {
     func cancel() {
         lock.lock()
         _cancelled = true
+        let authorized = authorizedProviderRun
         lock.unlock()
+        authorized?.cancel()
         transport?.cancel()
         runtime?.cancelAll()
     }
@@ -171,6 +203,13 @@ final class TextOnlyTaskEngine {
         if isCancelled {
             return TextOnlyOutcome(cancelled: true, route: "cancelled")
         }
+        lock.lock()
+        let authorized = authorizedProviderRun
+        lock.unlock()
+        if let authorized { return authorized.runOnce(prompt: prompt) }
+        #if !AGENT_TEST && !AGENT_FIXTURE
+        return TextOnlyOutcome(blocked: "No live text request authorized.", route: "authorized-provider")
+        #else
         guard let w = resolveWiring() else {
             // Default: fake. Also covers RouteWire off, empty store,
             // enabled-but-never-selected, and missing store.
@@ -196,6 +235,7 @@ final class TextOnlyTaskEngine {
             // Advisory swarm blocked (roles/consent) falls through to single.
         }
         return runOfflineSingle(prompt: prompt, store: w.store, runtime: w.runtime)
+        #endif
     }
 
     // MARK: - Fake (no store / no routable profile)
@@ -451,7 +491,7 @@ func runTaskPathTests() -> Int32 {
     check("held-terminal-reject", vmHeld.presentCount == 0 && vmHeld.lastReject == "held")
 
     // --- agent mode still uses correlator classify (existing AgentTest ideas) ---
-    let ident = RunIdentity.make(runID: "agent-run")
+    let ident = RunIdentity.make(runID: "00000000-0000-4000-8000-000000000001")
     let corr = TerminalCorrelator(
         identity: ident, knownIDs: ["old-1"], startLastID: "old-1", startHadSummary: true)
     func mkEntry(_ id: String, _ prompt: String, _ summary: String?, isSum: Bool = false) -> AgentTaskEntry {

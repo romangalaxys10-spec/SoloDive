@@ -30,7 +30,12 @@ enum SoloDiveAsset {
     /// Production: Contents/Resources/gemini-final-svg/. Lane/QA fallback is AGENT_TEST only.
     static var fallbackDirectories: [String] {
         #if AGENT_TEST
-        ProcessInfo.processInfo.environment["SOLODIVE_TEST_ASSETS_DIR"].map { [$0] } ?? []
+        // Only the explicit fixture resource directory supplied by test.sh.
+        // No developer scratch paths or user-home fallback.
+        if let dir = ProcessInfo.processInfo.environment["SOLODIVE_TEST_ASSETS_DIR"], !dir.isEmpty {
+            return [dir]
+        }
+        return []
         #else
         []
         #endif

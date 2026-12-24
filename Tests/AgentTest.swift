@@ -25,12 +25,149 @@ func check(_ name: String, _ cond: Bool, _ extra: String = "") {
 
 let d = AppDelegate()
 
+
+// Actual production prefill guard: unrelated or unread drafts are not
+// considered empty, including whitespace and stale owned-tagged drafts.
+let ownedDraft = "[[[RUN:12345678-1234-1234-1234-123456789ABC]]] test"
+check("agent-draft-empty-allowed", AppDelegate.agentDraftCanStage("", outgoing: ownedDraft))
+check("agent-draft-same-exact-allowed", AppDelegate.agentDraftCanStage(ownedDraft, outgoing: ownedDraft))
+check("agent-draft-unreadable-refused", !AppDelegate.agentDraftCanStage(nil, outgoing: ownedDraft))
+check("agent-draft-unrelated-refused", !AppDelegate.agentDraftCanStage("user draft", outgoing: ownedDraft))
+check("agent-draft-whitespace-preserved", !AppDelegate.agentDraftCanStage(" ", outgoing: ownedDraft))
+check("agent-draft-stale-tag-refused", !AppDelegate.agentDraftCanStage("[[[RUN:OLD]]] test", outgoing: ownedDraft))
+check("agent-draft-empty-outgoing-refused", !AppDelegate.agentDraftCanStage("", outgoing: ""))
+
+// Steering is blocked on the real production helper even when unheld;
+// the user's shared control-file bytes are not modified. This uses only
+// the test directory selected above.
+let steeringFixture = d.skydiveControlURL
+let steeringOriginal = Data(#"{"stop":true,"paused":true,"reason":"fixture-owner"}"#.utf8)
+try steeringOriginal.write(to: steeringFixture)
+check("unscoped-midtask-refused", !d.midTaskInstruction("do not dispatch"))
+check("unscoped-midtask-byte-identical", (try? Data(contentsOf: steeringFixture)) == steeringOriginal)
+d.writeControlFile(paused: false, stop: false)
+check("unscoped-production-write-noop", (try? Data(contentsOf: steeringFixture)) == steeringOriginal)
+try FileManager.default.removeItem(at: steeringFixture)
+
+// Actual shared production callback transition; no windows or launch.
+let transitionGen = d.wakeUIGeneration
+for (tag, route) in [("local", RunRoute.local), ("text", .text), ("web", .web), ("screen", .screen)] {
+    check("actual gate begin \(tag)", d.runGate.beginSubmitting(runTag: tag))
+    d.runGate.selectRoute(route, tag: tag)
+    check("actual callback rejects stale generation \(tag)", !d.settleRun(tag: tag, generation: transitionGen-1, success: true))
+    check("actual callback completion \(tag)", d.settleRun(tag: tag, generation: transitionGen, success: true) && d.runGate.canSubmit())
+}
+check("actual gate agent begin", d.runGate.beginSubmitting(runTag:"agent"))
+d.runGate.selectRoute(.agent,tag:"agent")
+check("actual no-window callback", d.settleRun(tag:"agent",generation:transitionGen,success:false,reason:"no-windows") && d.runGate.canSubmit())
+check("actual retry new identity", d.runGate.beginSubmitting(runTag:"agent-2"))
+d.runGate.selectRoute(.agent,tag:"agent-2")
+d.runGate.recordDispatchAttempt(tag:"agent-2")
+check("actual uncertain callback blocks",d.settleRun(tag:"agent-2",generation:transitionGen,success:false,reason:"uncertain",uncertain:true) && !d.runGate.canSubmit())
+check("actual late callback rejects", !d.settleRun(tag:"agent-2",generation:transitionGen,success:true))
+d.runGate.reset()
+
+
+// Production scope selection/invalidation with synthetic fixtures only.
+let scopeTest=AppDelegate()
+let scopeA=HistoryMemoryScope(project:"test",session:"one")!
+let scopeB=HistoryMemoryScope(project:"test",session:"two")!
+let scopeC=HistoryMemoryScope(project:"other",session:"one")!
+scopeTest.qaSelectConversationScope(scopeA)
+let scopeAPin=scopeTest.qaConversationPin
+scopeTest.qaPrimeConversationScope(runID:UUID().uuidString)
+let attachmentA=scopeTest.qaScopedContextSelectionID()
+check("scope fixture primed",scopeTest.qaPriorScopeStatePresent && scopeTest.qaActiveProjectMatches)
+scopeTest.qaSelectConversationScope(scopeA)
+check("same project/session preserves pin",scopeTest.qaConversationPin==scopeAPin && scopeTest.qaPriorScopeStatePresent && scopeTest.qaContextSelectionCurrent(attachmentA))
+scopeTest.qaSelectConversationScope(scopeB)
+check("changed session invalidates prior origin/follow/draft/recall",!scopeTest.qaPriorScopeStatePresent)
+check("changed session keeps old active pin mismatched",!scopeTest.qaActiveProjectMatches)
+check("changed session expires selected attachment",!scopeTest.qaContextSelectionCurrent(attachmentA))
+scopeTest.qaSelectConversationScope(scopeA)
+check("switch back does not revive old pin",scopeTest.qaConversationPin != scopeAPin && !scopeTest.qaActiveProjectMatches)
+scopeTest.qaPrimeConversationScope(runID:UUID().uuidString)
+scopeTest.qaSelectConversationScope(scopeC)
+check("different project invalidates prior state",!scopeTest.qaPriorScopeStatePresent && !scopeTest.qaActiveProjectMatches)
+
+// Actual history-capture helpers share the production exact-tag lifecycle.
+let historyScope = HistoryMemoryScope(project: "test", session: "isolated")!
+let hist = AppDelegate()
+let historyGen = hist.wakeUIGeneration
+func beginHistory(_ route: RunRoute) throws -> RunIdentity {
+    let id = RunIdentity.make(runID: UUID().uuidString)
+    check("history gate begin", hist.runGate.beginSubmitting(runTag: id.tag))
+    hist.runGate.selectRoute(route, tag: id.tag)
+    try hist.qaHistoryCapture(identity: id, scope: historyScope)
+    return id
+}
+func historyStatus(_ identity: RunIdentity) -> HistoryStatus? {
+    hist.qaHistoryRecords(scope: historyScope).first { $0.id.uuidString == identity.runID }?.status
+}
+let h1 = try beginHistory(.local)
+check("history exact run starts active", historyStatus(h1) == .active)
+check("history stale callback rejected", !hist.settleRun(tag:h1.tag,generation:historyGen-1,success:true))
+check("history wrong tag rejected", !hist.settleRun(tag:"wrong",generation:historyGen,success:true))
+check("history stale callbacks keep active", historyStatus(h1) == .active)
+check("history local actual settle", hist.settleRun(tag:h1.tag,generation:historyGen,success:true))
+check("history success completed", historyStatus(h1) == .completed)
+check("history reject late stop on completed", !hist.settleHistoryCancellation(tag:h1.tag,confirmed:true))
+check("history completed unchanged", historyStatus(h1) == .completed)
+let h2 = try beginHistory(.text)
+check("history actual failure settles", hist.settleRun(tag:h2.tag,generation:historyGen,success:false,reason:"blocked"))
+check("history failure not completed", historyStatus(h2) == .failed)
+let h3 = try beginHistory(.agent)
+check("history uncertain settle", hist.settleRun(tag:h3.tag,generation:historyGen,success:false,uncertain:true))
+check("history uncertain outcome", historyStatus(h3) == .uncertain)
+hist.runGate.confirmUpstreamIdle()
+let h4 = try beginHistory(.text)
+hist.runGate.markCancelRequested()
+hist.qaAbandonHistoryForStop(tag:h4.tag)
+check("history pending stop preserved active", historyStatus(h4) == .active)
+check("history wrong cancel rejected", !hist.settleHistoryCancellation(tag:h3.tag,confirmed:true))
+check("history pending ordinary completion rejected", !hist.settleRun(tag:h4.tag,generation:historyGen,success:true))
+check("history exact cancel acknowledgement", hist.settleHistoryCancellation(tag:h4.tag,confirmed:true))
+check("history true cancellation recorded", historyStatus(h4) == .cancelled)
+let h5 = try beginHistory(.agent)
+hist.runGate.markCancelRequested()
+hist.qaAbandonHistoryForStop(tag:h5.tag)
+check("history local-only stop settles", hist.settleHistoryCancellation(tag:h5.tag,confirmed:false,reason:"unknown"))
+check("history local-only is uncertain not cancelled", historyStatus(h5) == .uncertain)
+check("history metadata no raw prompt/result", hist.qaHistoryRecords(scope:historyScope).allSatisfy { $0.title.isEmpty && $0.result.isEmpty })
+
+// Reported nonempty upstream summary is not terminal proof.
+check("literal Stop requests cancellation", AppDelegate.explicitOwnedStopRequest(" STOP! "))
+check("mute and pause do not cancel", !AppDelegate.explicitOwnedStopRequest("stop listening")
+      && !AppDelegate.explicitOwnedStopRequest("pause")
+      && !AppDelegate.explicitOwnedStopRequest("mute mic"))
+let reported = AppDelegate()
+let reportGen = reported.wakeUIGeneration
+let reportID = RunIdentity.make(runID: UUID().uuidString)
+check("explicit stop idle only dismisses", !AppDelegate.explicitStopTargetsOwnedRun(reported.runGate))
+check("reported run begins", reported.runGate.beginSubmitting(runTag: reportID.tag))
+reported.runGate.selectRoute(.agent, tag: reportID.tag)
+reported.runGate.recordDispatchAttempt(tag: reportID.tag)
+try reported.qaHistoryCapture(identity: reportID, scope: historyScope)
+check("explicit stop targets owned dispatched run", AppDelegate.explicitStopTargetsOwnedRun(reported.runGate))
+check("stale summary generation refused", !reported.settleReportedSummary(tag: reportID.tag, generation: reportGen - 1))
+check("foreign summary refused", !reported.settleReportedSummary(tag: "foreign", generation: reportGen))
+check("correlated summary remains uncertain", reported.settleReportedSummary(tag: reportID.tag, generation: reportGen)
+      && reported.runGate.upstreamUnconfirmed && !reported.runGate.canSubmit())
+check("summary history not recorded as complete", reported.qaHistoryRecords(scope: historyScope)
+      .first { $0.id.uuidString == reportID.runID }?.status == .uncertain)
+check("explicit stop targets unknown owned run", AppDelegate.explicitStopTargetsOwnedRun(reported.runGate))
+check("claimed stop exact", reported.runGate.claimStopRequest(tag: reportID.tag))
+check("summary cannot replace requested cancellation", !reported.settleReportedSummary(tag: reportID.tag, generation: reportGen))
+check("stop not replayable", !reported.runGate.claimStopRequest(tag: reportID.tag))
+check("stop confirmation distinct", reported.settleHistoryCancellation(tag: reportID.tag, confirmed: true))
+check("explicit stop completed never dispatches cancellation", !AppDelegate.explicitStopTargetsOwnedRun(reported.runGate))
+
 // --- TerminalCorrelator (actual top-level types from AgentSBubble.swift) ---
 typealias Corr = TerminalCorrelator
 typealias Ident = RunIdentity
 typealias Entry = AgentTaskEntry
 
-let id = Ident.make(runID: "test-run")
+let id = Ident.make(runID: "12345678-1234-1234-1234-123456789ABC")
 let corr = Corr(identity: id, knownIDs: ["old-1"], startLastID: "old-1", startHadSummary: true)
 
 func entry(_ id: String, _ prompt: String, _ summary: String?, isSum: Bool = false) -> Entry {
@@ -44,6 +181,27 @@ if case .present(let eid, let sum, _) = corr.classify([
 ]) {
     check("classify-match", eid == "new-1" && sum == "answer")
 } else { check("classify-match", false) }
+
+// Actual three-bracket producer wrapper and exact header parsing.
+let wrapped = "[\(id.tag)] user text"
+check("classify-actual-triple-wrapper", corr.classify([entry("triple", wrapped, "answer")]) ==
+      .present(entryID: "triple", summary: "answer", prompt: wrapped))
+let foreignTag = Ident.make(runID: "22222222-2222-2222-2222-222222222222").tag
+let malformed = [
+    "Quoted \(id.tag) data", "[\(foreignTag)] old result cites \(id.tag)",
+    "[\(id.tag) malformed", "\(id.tag)] malformed", "\(id.tag)x",
+    "\(id.tag) \(id.tag) duplicate", "[\(id.tag)] [\(foreignTag)] duplicate",
+    "\(id.tag) [[RUN:broken]] malformed second header",
+    "  \(id.tag) not-leading"
+]
+for (index, prompt) in malformed.enumerated() {
+    check("classify-invalid-header-\(index)", corr.classify([entry("bad-\(index)", prompt, "answer")]) ==
+          .reject(reason: "no-producer-tag"))
+}
+let normalWithQuotedForeign = "[\(id.tag)] User says old context was \(foreignTag)"
+check("classify-leading-current-tag-with-old-data", corr.classify([entry("new-data", normalWithQuotedForeign, "answer")]) ==
+      .present(entryID: "new-data", summary: "answer", prompt: normalWithQuotedForeign))
+check("classify-malformed-identity-refused", !Corr.hasLeadingProducerTag("[[RUN:x]] task", expectedTag: "[[RUN:x]]"))
 
 // 2. prompt-only (no summary)
 if case .reject(let r) = corr.classify([entry("p", "\(id.tag) q", nil)]) {
@@ -61,8 +219,8 @@ if case .reject(let r) = corr.classify([entry("old-1", "\(id.tag) old", "old")])
 } else { check("classify-stale", false) }
 
 // 5. cancelled A during B
-let idA = Ident.make(runID: "A")
-let idB = Ident.make(runID: "B")
+let idA = Ident.make(runID: "87654321-1234-1234-1234-123456789ABC")
+let idB = Ident.make(runID: "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
 let corrB = Corr(identity: idB, knownIDs: ["base"], startLastID: "base", startHadSummary: true)
 if case .reject(let r) = corrB.classify([
     entry("base", "base", "base"),
@@ -125,7 +283,12 @@ d2.writeControlFile(paused: false, stop: true, at: tmp2, sentinel: sent2)
 check("plain-stop-not-latched", d2.safetyStopLatched(at: tmp2, sentinel: sent2) == false)
 
 // --- deliveryPrecheck: stale gen always; stop latch on real file ---
-check("precheck-stale-gen", d.deliveryPrecheck(pid: 1, wantGen: 999_999) == .staleGen)
+check("deterministic-systemui-first", AppDelegate.deliveryGuardDecision(systemUI: true,genCurrent: 1,genWanted: 2) == .systemUI)
+check("deterministic-stale-gen",AppDelegate.deliveryGuardDecision(systemUI: false,genCurrent: 1,genWanted: 2) == .staleGen)
+check("deterministic-current-gen",AppDelegate.deliveryGuardDecision(systemUI: false,genCurrent: 2,genWanted: 2) == nil)
+// On a locked/safety-critical desktop, systemUI has intentional priority.
+let expectedPrecheck: AppDelegate.DeliveryBlock = d.isSystemCriticalFrontmost() ? .systemUI : .staleGen
+check("precheck-stale-gen-or-systemui-first", d.deliveryPrecheck(pid: 1, wantGen: 999_999) == expectedPrecheck)
 let pre = d.deliveryPrecheck(pid: 1, wantGen: 0)
 print("OBSERVE precheck pid=1 wantGen=0 → \(String(describing: pre))")
 let myPid = ProcessInfo.processInfo.processIdentifier

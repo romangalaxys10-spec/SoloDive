@@ -79,7 +79,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
     var tokenCap: Int = 0
 
     /// Explicit bounded output. Always sent as `max_tokens`. Conservative worst-case
-    /// reserve is ceil(utf8Bytes/3) + ceil(maxOutputTokens/3) + 32. Not optional.
+    /// reserve is utf8Bytes + maxOutputTokens + envelope. Not optional.
     var maxOutputTokens: Int = 1024
 
     /// Response body bound in bytes.
@@ -91,7 +91,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
 
     /// Approval source. Preferred: the same ProviderStore used by RouteEngine.
     /// Fail-closed: activate() refuses if both `store` and `approvalChecker` are nil.
-    weak var store: ProviderStore?
+    var store: ProviderStore?
     var approvalChecker: ((_ endpoint: String, _ model: String) -> Bool)?
 
     // MARK: - Observers
@@ -244,6 +244,11 @@ final class HTTPSRoundTripTransport: CancellableTransport {
     /// the caller resets).
     func resetRun() {
         lock.lock()
+        guard _inFlight == 0 else { lock.unlock(); return }
+        _enabled = false
+        _activatedEndpoint = nil
+        _activatedModel = nil
+        _activatedCostPerCall = 0
         _cancelled = false
         _calls = []
         _tokensUsed = 0
@@ -316,14 +321,19 @@ final class HTTPSRoundTripTransport: CancellableTransport {
             lock.unlock()
             return MockResponse(code: Self.cancelledCode, body: "cancelled", retryAfter: nil)
         }
-        let nextReservedT = _tokensReserved + worstTokens
+        let (nextReservedT, overflow) = _tokensReserved.addingReportingOverflow(worstTokens)
         let nextReservedC = _costReserved + worstCost
-        let overT = tokenCap > 0 && nextReservedT > tokenCap
-        let overC = costCap > 0 && nextReservedC > costCap
+        let overT = overflow || (tokenCap > 0 && (nextReservedT > tokenCap || _tokensUsed > tokenCap - nextReservedT))
+        let overC = costCap > 0 && (nextReservedC > costCap || _costUsed > costCap - nextReservedC)
         if overT || overC {
             appendCallLocked(endpoint: endpoint, model: model, keyPresent: hadKey, promptHash: ph, code: 402)
             lock.unlock()
             return MockResponse(code: 402, body: overC ? "cost cap exceeded (pre-reserve)" : "token cap exceeded (pre-reserve)", retryAfter: nil)
+        }
+        guard _inFlight == 0 else {
+            appendCallLocked(endpoint: endpoint, model: model, keyPresent: hadKey, promptHash: ph, code: 409)
+            lock.unlock()
+            return MockResponse(code: 409, body: "another request is in flight", retryAfter: nil)
         }
         _tokensReserved += worstTokens
         _costReserved += worstCost
@@ -335,7 +345,8 @@ final class HTTPSRoundTripTransport: CancellableTransport {
             _inFlight = max(0, _inFlight - 1)
             if commit {
                 let actual = max(1, actualTokens)
-                _tokensUsed += actual
+                let (sum, overflow) = _tokensUsed.addingReportingOverflow(actual)
+                _tokensUsed = overflow ? Int.max : sum
                 _costUsed += costPerCall
                 _tokensReserved = max(0, _tokensReserved - worstTokens)
                 _costReserved = max(0, _costReserved - worstCost)
@@ -348,7 +359,8 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         }
 
         // Build request. Key never enters the URL.
-        guard let currentURL = chatCompletionsURL(from: ep) else {
+        guard let currentURL = Self.chatCompletionsURL(from: ep) else {
+            settle(release: true)
             record(endpoint: endpoint, model: model, keyPresent: hadKey, promptHash: ph, code: Self.disabledCode)
             return MockResponse(code: Self.disabledCode, body: "bad url", retryAfter: nil)
         }
@@ -360,6 +372,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
             "stream": preferStream,
         ]
         guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            settle(release: true)
             record(endpoint: endpoint, model: model, keyPresent: hadKey, promptHash: ph, code: Self.disabledCode)
             return MockResponse(code: Self.disabledCode, body: "encode failed", retryAfter: nil)
         }
@@ -370,6 +383,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         config.httpCookieAcceptPolicy = .never
         config.httpCookieStorage = nil
         config.urlCache = nil
+        config.urlCredentialStorage = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = effectiveTimeout
         config.timeoutIntervalForResource = effectiveTimeout
@@ -381,7 +395,8 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         }
 
         let originalHost = ep.host
-        let delegate = HTTPSSessionDelegate(originalHost: originalHost, maxBody: max(1, maxBodyBytes))
+        let box = LoadBox()
+        let delegate = HTTPSSessionDelegate(originalHost: originalHost, maxBody: max(1, min(Self.maxBodyBytesDefault, maxBodyBytes)), box: box)
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
@@ -418,13 +433,9 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         }
         req.httpBody = bodyData
 
-        let box = LoadBox()
-        let task = session.dataTask(with: req) { data, response, error in
-            box.data = data
-            box.response = response
-            box.error = error
-            box.signal()
-        }
+        // Use delegate streaming rather than completion-handler buffering.
+        // The body limit must be enforced while receiving, not after allocation.
+        let task = session.dataTask(with: req)
 
         lock.lock()
         if _cancelled || token?.isCancelled == true {
@@ -433,10 +444,19 @@ final class HTTPSRoundTripTransport: CancellableTransport {
             record(endpoint: endpoint, model: model, keyPresent: hadKey, promptHash: ph, code: Self.cancelledCode)
             return MockResponse(code: Self.cancelledCode, body: "cancelled", retryAfter: nil)
         }
+        guard _enabled, _activatedEndpoint == endpoint, _activatedModel == model,
+              (store?.isApproved(endpoint: endpoint, model: model)
+                ?? approvalChecker?(endpoint, model) ?? false) else {
+            lock.unlock()
+            settle(release: true)
+            record(endpoint: endpoint, model: model, keyPresent: hadKey, promptHash: ph, code: Self.disabledCode)
+            return MockResponse(code: Self.disabledCode, body: "consent changed before transmission", retryAfter: nil)
+        }
         _currentTask = task
-        lock.unlock()
-
+        // Start inside the activation/cancel lock. cancel() cannot miss a
+        // resumed task, and no revoked activation is observed after unlocking.
         task.resume()
+        lock.unlock()
         let waitOK = box.wait(timeout: effectiveTimeout + 5)
 
         lock.lock()
@@ -536,7 +556,8 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         // the conservative UTF-8 pre-reserve estimate. Never below 1.
         let committedTokens: Int
         if let u = Self.parseUsageTokens(bodyOut) {
-            committedTokens = max(1, u.prompt + u.completion)
+            let (sum, overflow) = u.prompt.addingReportingOverflow(u.completion)
+            committedTokens = overflow ? Int.max : max(1, sum)
         } else {
             committedTokens = worstTokens
         }
@@ -547,28 +568,14 @@ final class HTTPSRoundTripTransport: CancellableTransport {
 
     // MARK: - Private helpers
 
-    /// ceil(a / 3) for a >= 0, without `a + 2` overflow.
-    private static func ceilDiv3(_ a: Int) -> Int {
-        guard a > 0 else { return 0 }
-        return (a - 1) / 3 + 1
-    }
-
-    /// Conservative worst-case token estimate from UTF-8 BYTES, not `Character` count.
-    ///
-    /// `prompt.count / 4` is not worst-case: CJK is 3 UTF-8 bytes/char, emoji is 4,
-    /// combining marks add bytes that `count` hides. Worst-case BPE on multibyte
-    /// text is closer to 1 token per 3 bytes. This bound MUST over-estimate
-    /// CJK / emoji / combining text relative to the old `count/4` heuristic.
-    ///
-    /// tokens_worst ≈ ceil(utf8Bytes / 3) + ceil(maxOutputTokens / 3) + envelope(32)
-    ///
-    /// Used for the pre-reserve (ZERO wire when the cap is insufficient).
-    /// `max_tokens` is still sent on the wire; this is a local hold, not a
-    /// server-side cap.
+    /// Conservative local token hold: one token per UTF-8 input byte plus
+    /// the *whole* requested output-token cap and framing allowance.
+    /// Provider-specific tokenization/extra context can differ; this is not
+    /// a guarantee of external usage or billing.
     static func worstCaseTokenEstimate(prompt: String, maxOutputTokens: Int) -> Int {
-        let inTok = ceilDiv3(prompt.utf8.count)
-        let outTok = ceilDiv3(max(0, maxOutputTokens))
-        return max(1, inTok + outTok + tokenEnvelope)
+        let (subtotal, a) = prompt.utf8.count.addingReportingOverflow(max(0, maxOutputTokens))
+        let (total, b) = subtotal.addingReportingOverflow(tokenEnvelope)
+        return a || b ? Int.max : max(1, total)
     }
 
     private func appendCallLocked(endpoint: String, model: String, keyPresent: Bool, promptHash: Int, code: Int) {
@@ -587,7 +594,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
     }
 
     /// https URL for chat completions. No query, no fragment, no credentials.
-    private func chatCompletionsURL(from ep: ApprovedEndpoint) -> URL? {
+    static func chatCompletionsURL(from ep: ApprovedEndpoint) -> URL? {
         var comps = URLComponents()
         comps.scheme = "https"
         comps.host = ep.host
@@ -747,14 +754,16 @@ final class LoadBox {
 final class HTTPSSessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate {
     let originalHost: String
     let maxBody: Int
+    private let box: LoadBox
 
     private(set) var body = Data()
     private(set) var tooLarge = false
     private(set) var redirectRefused = false
 
-    init(originalHost: String, maxBody: Int) {
+    init(originalHost: String, maxBody: Int, box: LoadBox) {
         self.originalHost = originalHost.lowercased()
         self.maxBody = maxBody
+        self.box = box
     }
 
     /// ANY redirect is refused. Auth cannot follow to another origin, port, or path.
@@ -770,14 +779,17 @@ final class HTTPSSessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTa
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        body.append(data)
-        if body.count > maxBody {
+        guard !tooLarge, data.count <= maxBody - body.count else {
             tooLarge = true
             dataTask.cancel()
+            return
         }
+        body.append(data)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        box.response = response
+        if response.expectedContentLength > Int64(maxBody) { tooLarge = true }
         if tooLarge {
             completionHandler(.cancel)
         } else {
@@ -786,11 +798,18 @@ final class HTTPSSessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTa
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // Completion handler already carries the error.
+        box.data = body
+        box.error = error
+        box.signal()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        // Never supply a credential. Server trust is the default evaluation.
-        completionHandler(.performDefaultHandling, nil)
+        // Preserve platform TLS trust. Refuse any challenge seeking additional
+        // credentials; the only authentication is the scoped bearer header.
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
+            completionHandler(.performDefaultHandling, nil)
+        } else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+        }
     }
 }

@@ -10,12 +10,7 @@ enum OverlayMode: String {
 /// Phase 1: Bubble is the exclusive owner of conversational and completion UI.
 /// Cursor keeps pointer, click ripple, target highlights and short action captions.
 enum AgentLink {
-    /// New HELD first. Legacy Bubble ID kept only so a stray old process is detected, never launched.
-    static let bubbleBundleIDs = ["local.opensky.solo-dive-beta", "local.opensky.agent-bubble", "com.local.agent-s-bubble"]
-    /// Exact validated HELD path. Never old quarantine / never /Applications/Agent! Bubble.app.
-    static let heldAppPath = "/Applications/SoloDiveBeta-HELD-complete.app"
-    /// Documented local IPC preserved: Cursor asks the runtime to present the last terminal reply.
-    static let showLastReply = Notification.Name("local.opensky.agent-bubble.showLastReply")
+    static let showLastReply = CompanionLaunchPolicy.showReplyName
 
     static func holdLatched() -> Bool {
         let sent = NSString(string: "~/.cache/safety-suspend.sentinel").expandingTildeInPath
@@ -23,17 +18,15 @@ enum AgentLink {
         var malformed = false
         if let data = FileManager.default.contents(atPath: sent),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if (obj["latched"] as? Bool) == true, let r = obj["reason"] as? String, r.contains("safety") {
-                return true
-            }
+            guard let latched = obj["latched"] as? Bool else { return true }
+            if latched { return true }
         } else if FileManager.default.fileExists(atPath: sent) {
             malformed = true
         }
         if let data = FileManager.default.contents(atPath: ctrl),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            if (obj["stop"] as? Bool) == true, let r = obj["reason"] as? String, r.contains("safety") {
-                return true
-            }
+            guard let stop = obj["stop"] as? Bool else { return true }
+            if stop { return true }
         } else if FileManager.default.fileExists(atPath: ctrl) {
             malformed = true
         }
@@ -396,12 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var mode: OverlayMode = .alwaysOn
     private var writerEnabled: Bool = false
-    private var autoHideAgentAfterBubble: Bool = true
     private let agentBundleID = "Agent.app.toddbruss"
-    private let bubbleBundleIDs = AgentLink.bubbleBundleIDs
-    private var lastActivatedBundleID: String = ""
-    private var pendingAutoHideWorkItem: DispatchWorkItem?
-    private var userRequestedAgentOpen: Bool = false
     private var syntheticTargetUntil: Date = .distantPast
     private var lastPhysicalMouse: NSPoint = NSEvent.mouseLocation
     private var globalMouseMonitor: Any?
@@ -434,7 +422,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var whenMovingItem: NSMenuItem!
     private var offItem: NSMenuItem!
     private var writerToggleItem: NSMenuItem!
-    private var autoHideToggleItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Phase 1: atomic single instance. The new process exits before any window exists.
@@ -447,7 +434,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.contentView = overlayView
         window.orderFrontRegardless()
 
-        lastActivatedBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
 
         NotificationCenter.default.addObserver(
             self,
@@ -473,46 +459,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.frontmostApplication?.bundleIdentifier == agentBundleID
     }
 
-    private func scheduleHideAgent(delay: TimeInterval = 0.60) {
-        guard autoHideAgentAfterBubble, !userRequestedAgentOpen else { return }
-        // P0: no hide race with AXConfirm. Never hide Firefox / modal / other apps.
-        if FileManager.default.fileExists(atPath: "/tmp/local.opensky.agent-bubble.delivering") { return }
-        guard isAgentFrontmost() else { return }
-        pendingAutoHideWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.autoHideAgentAfterBubble, !self.userRequestedAgentOpen else { return }
-            if FileManager.default.fileExists(atPath: "/tmp/local.opensky.agent-bubble.delivering") { return }
-            if !isAgentFrontmost() { return }  // never hide Firefox / modal / other
-            if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == self.agentBundleID }),
-               !app.isTerminated {
-                app.hide()
-            }
-        }
-        pendingAutoHideWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-    }
-
     @objc private func appDidActivate(_ notification: Notification) {
+        // Explicit foreground changes never cause Cursor to hide an app.
+        // Suppress duplicate captions while the user is inspecting Agent!.
         guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              let bid = app.bundleIdentifier else { return }
-
-        lastActivatedBundleID = bid
-
-        if bid == agentBundleID {
-            if autoHideAgentAfterBubble && !userRequestedAgentOpen {
-                // Keep Agent! in background (Bubble is LSUIElement so it doesn't fire didActivate)
-                scheduleHideAgent(delay: 0.60)
-            } else {
-                // User explicitly opened Agent! UI: keep it open and suppress duplicate HUD
-                pendingAutoHideWorkItem?.cancel()
-                writerTargetAlpha = 0.0
-                overlayView.writerStatusText = nil
-                overlayView.needsDisplay = true
-            }
-        } else if userRequestedAgentOpen {
-            // User switched away from Agent! after inspecting it -> resume background mode
-            userRequestedAgentOpen = false
-        }
+              app.bundleIdentifier == agentBundleID else { return }
+        writerTargetAlpha = 0.0
+        overlayView.writerStatusText = nil
+        overlayView.needsDisplay = true
     }
 
     private func computeAllScreensFrame() -> NSRect {
@@ -566,10 +520,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         writerToggleItem.target = self
         menu.addItem(writerToggleItem)
 
-        autoHideToggleItem = NSMenuItem(title: "Keep Agent! in Background", action: #selector(toggleAutoHide), keyEquivalent: "")
-        autoHideToggleItem.target = self
-        menu.addItem(autoHideToggleItem)
-
         let openAgentItem = NSMenuItem(title: "Open Agent! Window", action: #selector(openAgentWindow), keyEquivalent: "")
         openAgentItem.target = self
         menu.addItem(openAgentItem)
@@ -596,7 +546,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         whenMovingItem.state = (mode == .whenMoving) ? .on : .off
         offItem.state = (mode == .off) ? .on : .off
         writerToggleItem.state = writerEnabled ? .on : .off
-        autoHideToggleItem.state = autoHideAgentAfterBubble ? .on : .off
     }
 
     @objc private func selectAlwaysOn() { mode = .alwaysOn; updateMenuChecks(); overlayView.needsDisplay = true }
@@ -612,61 +561,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlayView.needsDisplay = true
     }
 
-    @objc private func toggleAutoHide() {
-        autoHideAgentAfterBubble.toggle()
-        if !autoHideAgentAfterBubble {
-            pendingAutoHideWorkItem?.cancel()
-        } else {
-            userRequestedAgentOpen = false
-            if isAgentFrontmost() { scheduleHideAgent(delay: 0.1) }
+    @MainActor @objc private func openAgentWindow() {
+        let plan = CompanionLaunchPolicy.decide(
+            expectedID: CompanionLaunchPolicy.agentID, paths: CompanionLaunchPolicy.agentPaths,
+            running: CompanionLaunchPolicy.observedRunning(), held: AgentLink.holdLatched(),
+            intent: .explicitOpen, bundleIDAt: CompanionLaunchPolicy.bundleID(at:))
+        switch plan {
+        case .reuse(let pid, let activates):
+            guard activates, CompanionLaunchPolicy.verifiedRunning(
+                expectedID: CompanionLaunchPolicy.agentID, pid: pid,
+                running: CompanionLaunchPolicy.observedRunning(), held: AgentLink.holdLatched()),
+                let app = NSRunningApplication(processIdentifier: pid) else { return }
+            if app.isHidden { app.unhide() }
+            app.activate()
+        case .launch(let url, let activates):
+            guard CompanionLaunchPolicy.confirmColdAgentOpen(),
+                  CompanionLaunchPolicy.decide(expectedID: CompanionLaunchPolicy.agentID,
+                    paths: CompanionLaunchPolicy.agentPaths, running: CompanionLaunchPolicy.observedRunning(),
+                    held: AgentLink.holdLatched(), intent: .explicitOpen,
+                    bundleIDAt: CompanionLaunchPolicy.bundleID(at:)) == plan else { return }
+            NSWorkspace.shared.openApplication(at: url,
+                configuration: CompanionLaunchPolicy.configuration(activates: activates),
+                completionHandler: nil)
+        case .blocked(let why):
+            NSLog("CURSOR explicit open blocked: %@", why)
         }
-        updateMenuChecks()
     }
 
-    @objc private func openAgentWindow() {
-        userRequestedAgentOpen = true
-        pendingAutoHideWorkItem?.cancel()
-        if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == agentBundleID }) {
-            app.unhide()
-            app.activate(options: [.activateAllWindows])
-        } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Agent!.app"))
-        }
-    }
+    private var showReplyInFlight = false
 
-    /// Show Last Reply is routed over documented local IPC to the current bundle only.
-    /// No auto-start while held. Never old quarantine. Never /Applications/Agent! Bubble.app.
-    /// Fresh hold/identity check before IPC and after any asynchronous launch. No delayed IPC after hold.
+    /// Explicit menu action only. Never auto-launch from polling; no old receiver.
     @objc private func showLastReply() {
-        if AgentLink.holdLatched() {
-            NSLog("CURSOR hold-blocks-showLastReply")
-            return
-        }
-        let intended = URL(fileURLWithPath: AgentLink.heldAppPath)
-        if isBubbleRunning() {
-            // Fresh hold before IPC.
-            if AgentLink.holdLatched() { return }
-            DistributedNotificationCenter.default().postNotificationName(
-                AgentLink.showLastReply, object: nil, userInfo: nil, deliverImmediately: true)
-            return
-        }
-        guard FileManager.default.fileExists(atPath: intended.path) else {
-            NSLog("CURSOR held-app-missing")
-            return
-        }
-        if AgentLink.holdLatched() { return }
-        NSWorkspace.shared.openApplication(at: intended, configuration: NSWorkspace.OpenConfiguration()) { running, error in
-            guard error == nil, running?.bundleIdentifier == "local.opensky.solo-dive-beta" else {
-                NSLog("CURSOR launch-wrong-id")
-                return
+        guard !showReplyInFlight else { return }
+        let plan = CompanionLaunchPolicy.decide(
+            expectedID: CompanionLaunchPolicy.bubbleID, paths: [CompanionLaunchPolicy.bubblePath],
+            running: CompanionLaunchPolicy.observedRunning(), held: AgentLink.holdLatched(),
+            intent: .background, bundleIDAt: CompanionLaunchPolicy.bundleID(at:))
+        switch plan {
+        case .reuse(let pid, false):
+            postShowReply(to: pid)
+        case .launch(let url, false):
+            showReplyInFlight = true
+            NSWorkspace.shared.openApplication(at: url,
+                configuration: CompanionLaunchPolicy.configuration(activates: false)) { [weak self] running, error in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.showReplyInFlight = false
+                    guard error == nil,
+                          running?.bundleIdentifier == CompanionLaunchPolicy.bubbleID,
+                          let pid = running?.processIdentifier else { return }
+                    self.postShowReply(to: pid)
+                }
             }
-            if AgentLink.holdLatched() {
-                NSLog("CURSOR hold-after-launch-blocks-IPC")
-                return
-            }
-            DistributedNotificationCenter.default().postNotificationName(
-                AgentLink.showLastReply, object: nil, userInfo: nil, deliverImmediately: true)
+        case .blocked(let why):
+            NSLog("CURSOR show reply blocked: %@", why)
+        default:
+            break // never activate the Bubble on this path
         }
+    }
+
+    private func postShowReply(to pid: pid_t) {
+        guard CompanionLaunchPolicy.verifiedRunning(
+            expectedID: CompanionLaunchPolicy.bubbleID, pid: pid,
+            running: CompanionLaunchPolicy.observedRunning(), held: AgentLink.holdLatched()) else { return }
+        DistributedNotificationCenter.default().postNotificationName(
+            AgentLink.showLastReply, object: nil,
+            userInfo: ["targetBundleID": CompanionLaunchPolicy.bubbleID, "targetPID": NSNumber(value: pid)],
+            deliverImmediately: true)
     }
 
     @objc private func dismissOverlay() {
@@ -706,8 +667,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func isBubbleRunning() -> Bool {
-        NSWorkspace.shared.runningApplications.contains { app in
-            app.bundleIdentifier == "local.opensky.solo-dive-beta"
+        CompanionLaunchPolicy.observedRunning().contains {
+            $0.bundleID == CompanionLaunchPolicy.bubbleID ||
+            CompanionLaunchPolicy.oldBubbleIDs.contains($0.bundleID)
         }
     }
 
@@ -739,7 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func pollAgentFiles() {
         // Phase 1: when Bubble is running, Cursor never draws conversational/completion UI.
-        if isBubbleRunning() {
+        if AgentLink.holdLatched() || isBubbleRunning() {
             if writerTargetAlpha > 0.01 || overlayView.writerStatusText != nil {
                 writerTargetAlpha = 0.0
                 overlayView.writerStatusText = nil

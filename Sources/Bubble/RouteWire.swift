@@ -408,9 +408,9 @@ func runRouteWireTests() -> Int32 {
     // No implicit append: third enabled profile is not in the chain.
     pairStore.upsert(mkProfile(
         id: "extra", name: "Extra fake",
-        endpoint: "https://api.z.ai/v1", model: "glm-5.3-flashx-legal"))
+        endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model"))
     _ = pairStore.setKey("fake-extra-key-DO-NOT-LOG", for: "extra")
-    pairStore.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flashx-legal", costPerCall: 0)
+    pairStore.approve(endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model", costPerCall: 0)
     check("chain-no-implicit-append", RouteWire.explicitChain(pairStore).count == 2,
           "\(RouteWire.explicitChain(pairStore))")
 
