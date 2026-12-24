@@ -62,7 +62,7 @@
 - Native preview and isolated visual/logic tests have run on Apple silicon; this repository snapshot is a distinct build. See [QA status](docs/QA.md) for exactly what was rerun.
 - A background-first delivery fix is being developed; no claim is made that the backend window never appears until real cold/warm integration is validated.
 - Live multi-provider routing, fallback, swarm, all app coverage, continuous voice and actual portability beyond the tested machine are not certified.
-- Live integration tested with **Z.AI GLM-5.3-FlashX-legal** (code + vision): one user-authorized Firefox launch completed successfully and returned a single correlated result. This is the observed model configuration, not a guarantee about other models or an endorsement.
+- Development with **Z.AI GLM-5.3-FLASH via ZCode**. The earlier live smoke test demonstrates the companion integration, not certification of any specific model or an endorsement.
 - Conversation continuity, contextual draft insertion and optional local memory are under active development; the current preview is not a claim that those features are complete.
 
 ## Quick start
