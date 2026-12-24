@@ -185,7 +185,21 @@ import UniformTypeIdentifiers
         expect("wrong project review",WorkflowError.scope) { try lib.review(id:recipe.id,projectID:UUID(),revision:recipe.revision,userConfirmedDisplayedRecipe:true) }
         let local = try lib.persistenceData(projectID:project)
         var restored = try WorkflowLibrary.loadProject(local,projectID:project)
-        check("persisted recipe no run private data",restored.recipes == [recipe] && !String(decoding:local,as:UTF8.self).contains(target.windowID + "\""))
+        // Assert the persisted wire schema rather than a one-character suffix
+        // search: a random recipe UUID may legitimately end in the letter A.
+        let document = try JSONSerialization.jsonObject(with:local) as? [String:Any]
+        let rows = document?["recipes"] as? [[String:Any]]
+        let steps = rows?.first?["steps"] as? [[String:Any]]
+        let expectedRecipeKeys: Set<String> = ["id","revision","projectID","name","steps","origin"]
+        let expectedStepKeys: Set<String> = ["id","action","appBundleID","route","inputSlots"]
+        let noRuntimeFields = Set(document?.keys.map{$0} ?? []) == ["version","recipes"]
+            && rows?.count == 1 && Set(rows?.first?.keys.map{$0} ?? []) == expectedRecipeKeys
+            && steps?.count == 1 && Set(steps?.first?.keys.map{$0} ?? []) == expectedStepKeys
+        let encoded = String(decoding:local,as:UTF8.self)
+        check("persisted recipe no run private data",restored.recipes == [recipe] && noRuntimeFields
+            && !encoded.contains(run.uuidString) && !encoded.contains(proof.receiptID.uuidString)
+            && !encoded.contains(target.processIncarnation.uuidString))
+
         expect("restore does not grant run",WorkflowError.consent) { _ = try restored.openRun(id:recipe.id,projectID:project,userConfirmedNewRun:true) }
         expect("cross project load denied",WorkflowError.invalid) { _ = try WorkflowLibrary.loadProject(local,projectID:UUID()) }
         try lib.review(id:recipe.id,projectID:project,revision:recipe.revision,userConfirmedDisplayedRecipe:true)
