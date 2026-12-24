@@ -1,0 +1,17 @@
+.DS_Store
+dist/
+.build/
+.cache/
+*.app/
+*.zip
+*.dmg
+*.log
+*.pem
+*.key
+*.p12
+.env*
+*.local
+.agent-s-bubble.json
+task_history.json
+credentials.json
+*.xcuserstate

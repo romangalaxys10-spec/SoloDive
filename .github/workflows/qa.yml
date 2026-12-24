@@ -1,0 +1,19 @@
+# Requires dedicated disposable macOS ARM64 runner with matching SDK.
+# Never run untrusted public pull requests on an owner workstation.
+name: Companion QA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, ARM64, solodive-sdk-27]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: ./scripts/build.sh
+      - run: ./scripts/test.sh
