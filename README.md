@@ -10,7 +10,7 @@
 ![macOS](https://img.shields.io/badge/Platform-macOS-black?logo=apple)
 ![Swift](https://img.shields.io/badge/Swift-native-orange?logo=swift)
 ![Status](https://img.shields.io/badge/Status-development%20preview-amber)
-![License](https://img.shields.io/badge/License-review%20pending-lightgrey)
+![License](https://img.shields.io/badge/Companion%20license-MIT-green)
 
 **Our goal is to build the best open-source alternative to OpenAI SkyDive.**
 
@@ -18,7 +18,7 @@
 
 </div>
 
-> **Development preview.** The goal above is our ambition, not a claim of parity with or endorsement by OpenAI. SoloDive is an independent companion; the Agent! backend is a separately installed dependency with its own license and terms. The companion's public license is pending provenance/owner review.
+> **Development preview.** The goal above is our ambition, not a claim of parity with or endorsement by OpenAI. SoloDive is an independent companion; the Agent! backend is a separately installed dependency with its own license and terms. The independently authored companion is MIT-licensed; this does not grant a license to the Agent! backend.
 
 ## A little more alive, a little less in the way
 
@@ -62,7 +62,8 @@
 - Native preview and isolated visual/logic tests have run on Apple silicon; this repository snapshot is a distinct build. See [QA status](docs/QA.md) for exactly what was rerun.
 - A background-first delivery fix is being developed; no claim is made that the backend window never appears until real cold/warm integration is validated.
 - Live multi-provider routing, fallback, swarm, all app coverage, continuous voice and actual portability beyond the tested machine are not certified.
-- The tested upstream integration used Z.AI `glm-5.3-flashx-legal (code) (vision)`. This is a historical observed configuration, not proof of every supported model, and not an endorsement.
+- Live integration tested with **Z.AI GLM-5.3-FlashX-legal** (code + vision): one user-authorized Firefox launch completed successfully and returned a single correlated result. This is the observed model configuration, not a guarantee about other models or an endorsement.
+- Conversation continuity, contextual draft insertion and optional local memory are under active development; the current preview is not a claim that those features are complete.
 
 ## Quick start
 
@@ -97,7 +98,13 @@ Use the [release process](docs/RELEASING.md) to synchronize tested commits and v
 
 - **Original execution framework:** [AgentiLoop Agent!](https://github.com/AgentiLoop/Agent) by Todd Bruss / AgentiLoop.ai (a Logos InkPen LLC company). Required upstream notice: Copyright (c) 2026 AgentiLoop.ai, a Logos InkPen LLC company (https://AgentiLoop.ai).
 - The current upstream [license](https://github.com/AgentiLoop/Agent/blob/main/LICENSE) is PolyForm Noncommercial 1.0.0. Its source and binary terms must be respected; commercial use is not permitted absent a separate license. We do not redistribute its source or official signed binaries here.
-- This independently authored companion's proposed license is subject to provenance and owner's authorization; see [NOTICE](NOTICE.md).
+- The independently authored SoloDive companion code and assets are licensed under [MIT](LICENSE), subject to the third-party notices in [NOTICE](NOTICE.md). No upstream runtime is included.
 - SoloDive is independent and not affiliated with Apple, OpenAI, Agent!, or Z.AI. All third-party marks are used solely for attribution.
+
+## Optional Z.AI invite
+
+[![Z.AI Coding Plans — Check invite offer](docs/images/zai-referral.svg)](https://z.ai/subscribe?ic=R0K78RJKNW)
+
+Optional referral link; the publisher may receive referral benefits. Eligibility and any discount are determined by Z.AI at checkout. No specific discount is guaranteed. This is not required to use SoloDive.
 
 Developed with attention to the calm, expressive and fluid desktop-agent experience.
