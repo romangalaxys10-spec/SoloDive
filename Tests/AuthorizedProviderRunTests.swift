@@ -362,5 +362,48 @@ do {
     } else { check("native synthetic row offscreen cache", false) }
 }
 
+// Same host does not mean same billing. No genuine credentials or network.
+do {
+    let canonical="https://api.z.ai/api/coding/paas/v4"
+    let planURLs=[canonical,canonical+"/","https://api.z.ai:443/api/coding/paas/v4"]
+    for (i,url) in planURLs.enumerated() {
+        let ep=EndpointPolicy.parse(url)!
+        check("exact subscription base [\(i)]",EndpointPolicy.isPlanEndpoint(ep))
+        check("canonical wire path [\(i)]",HTTPSRoundTripTransport.chatCompletionsURL(from:ep)?.path=="/api/coding/paas/v4/chat/completions")
+    }
+    let nonPlans=["https://api.z.ai/api/paas/v4","https://api.z.ai/v1","https://api.z.ai/api/coding/paas/v4//","https://api.z.ai/api/coding/paas/v4/other","https://api.z.ai:444/api/coding/paas/v4","https://api.z.ai.evil.invalid/api/coding/paas/v4","https://apihub.agnes-ai.com/v1","https://api.z.ai/api/coding/paas/v4/chat/completions"]
+    for (i,url) in nonPlans.enumerated() {
+        let ep=EndpointPolicy.parse(url)!
+        check("not a plan endpoint [\(i)]",!EndpointPolicy.isPlanEndpoint(ep))
+        let f=Fixture()
+        var p=f.store.profile("alpha")!;p.endpoint=url;p.paidOptIn=false
+        f.store.upsert(p);_ = f.store.setKey("synthetic-alpha",for:"alpha")
+        f.store.setFallbacks([])
+        f.store.approve(endpoint:url,model:"a1",costPerCall:0)
+        ConsentStubProtocol.reset([200])
+        check("general/custom route denied before consent [\(i)]",ProviderRunDraft.prepare(f.store.store)==nil)
+        check("general/custom readiness denied [\(i)]",ProviderReadiness.evaluate(profile:p,store:f.store,costCap:0,transport:.offlineInjected) == .missingConsent)
+        let offline=OfflineTransport()
+        let route=RouteEngine(store:f.store,transport:offline,costCap:0)
+        let generation=route.generation
+        _=route.run(RouteRequest(prompt:"synthetic",generation:generation,stop:false))
+        check("general/custom offline route zero sends [\(i)]",offline.calls.isEmpty)
+        let adapter=HTTPSRoundTripTransport(store:f.store,costCap:0)
+        adapter.urlProtocolClass=ConsentStubProtocol.self
+        check("general/custom transport activation denied [\(i)]",!adapter.activateConsent(destination:url,model:"a1",costPerCall:0))
+        _=adapter.send(endpoint:url,model:"a1",prompt:"synthetic",key:"fixture")
+        check("general/custom zero wire [\(i)]",ConsentStubProtocol.snapshot().isEmpty)
+        p.paidOptIn=true;f.store.upsert(p)
+        if let paid=ProviderRunDraft.prepare(f.store.store) {
+            check("paid route not labeled plan [\(i)]",!paid.routes[0].planHost)
+            check("paid route zero-price denied [\(i)]",ProviderRunConsent(draft:paid,pricesUSD:[0],compare:false,costCapUSD:1,prompt:f.prompt)==nil)
+            check("paid route positive-price allowed [\(i)]",ProviderRunConsent(draft:paid,pricesUSD:[0.25],compare:false,costCapUSD:1,prompt:f.prompt) != nil)
+        } else { check("paid route draft [\(i)]",false) }
+    }
+    for url in ["https://api.z.ai/api/coding/paas/%76%34","https://api.z.ai/api/coding/paas/../paas/v4","https://api.z.ai/api/coding/paas/v4?x=q","https://api.z.ai/api/coding/paas/v4#fragment"] {
+        check("ambiguous path never treated as plan",EndpointPolicy.parse(url).map{!EndpointPolicy.isPlanEndpoint($0)} ?? true)
+    }
+}
+
 print("PASS=\(pass) FAIL=\(fail)")
 exit(fail == 0 ? 0 : 1)

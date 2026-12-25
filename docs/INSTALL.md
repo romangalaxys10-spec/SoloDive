@@ -24,11 +24,17 @@ blocked, build from reviewed source on your own Mac or wait for a notarized rele
    It does not launch either app.
 5. Open SoloDive from Applications yourself. If the safety hold is active, resolve
    the underlying issue first; do not remove or override it just to show the UI.
-   Make Accessibility, microphone/speech and screen-recording decisions yourself
-   in normal macOS settings. Denial must block the affected operation.
+   In desktop mode when Accessibility is missing, SoloDive presents its own
+   setup wizard once. Choose **Enable Accessibility** to open normal macOS settings,
+   or **Use text-only chat** to type without granting Accessibility. Make
+   microphone/speech and screen-recording decisions yourself; denial blocks the
+   affected operation. Text-only mode does not grant desktop control.
 6. Start with a harmless literal request to open an installed app. Verify the
    exact app shown in the review. Reject an ambiguous app; never repeat an unknown
-   outcome to try to force success.
+   outcome to try to force success. A reviewed HTTPS address handoff such as
+   `open https://example.com/docs in Firefox` requires separate review of the
+   exact address and browser; it does not verify a loaded page. See
+   [browser scope and limits](browser-navigation.md).
 7. For text-only requests, explicitly select **Text-only (ask before AI providers)**.
    Configure provider profiles and credentials through the companion's settings,
    choose main and fallback models, then review the exact task text, recipients

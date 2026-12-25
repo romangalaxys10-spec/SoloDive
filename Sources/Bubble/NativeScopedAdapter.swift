@@ -12,6 +12,31 @@ enum NativeScopeError: Error, Equatable {
     case unsafeSurface, changed, alreadyUsed, noConsent, unsupported, uncertainEffect
 }
 
+enum NativeBrowserAddress {
+    static func verifiedHTTPS(_ raw: String) -> URL? {
+        guard raw.hasPrefix("https://"), raw.utf8.count <= 2048,
+              raw.unicodeScalars.allSatisfy({ $0.isASCII && !CharacterSet.controlCharacters.contains($0) && !CharacterSet.whitespacesAndNewlines.contains($0) }),
+              !raw.utf8.contains(92), !raw.contains("@"),
+              let c = URLComponents(string:raw), c.scheme == "https",
+              c.user == nil, c.password == nil, c.query == nil, c.fragment == nil,
+              c.port == nil || c.port == 443,
+              let rawHost = c.host, rawHost == rawHost.lowercased(), rawHost.utf8.count <= 253,
+              !rawHost.hasSuffix("."), !rawHost.contains("%"), c.percentEncodedHost == rawHost,
+              let decoded = raw.removingPercentEncoding,
+              !decoded.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let url = c.url, url.absoluteString == raw else { return nil }
+        let labels = rawHost.split(separator:".",omittingEmptySubsequences:false)
+        guard labels.count >= 2, let tld = labels.last, tld.count >= 2,
+              tld.allSatisfy({ $0.isASCII && $0.isLetter }),
+              !["local","localhost","internal","lan","home","corp","test","invalid","example","onion"].contains(String(tld)),
+              !labels.contains(where: { label in
+                  label.isEmpty || label.utf8.count > 63 || label.hasPrefix("-") || label.hasSuffix("-") ||
+                  label.hasPrefix("xn--") || !label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+              }) else { return nil }
+        return url
+    }
+}
+
 struct NativeProcessIdentity: Equatable {
     let bundleID: String
     let path: String
@@ -29,6 +54,13 @@ struct ReviewedNativeApp: Equatable {
     let approvalID: UUID
     let path: String
     let bundleID: String
+    // A URL handoff approval is for this exact URL; app-only approval cannot
+    // be upgraded into navigation or reused for a different address.
+    let navigationURL: URL?
+    init(approvalID:UUID,path:String,bundleID:String,navigationURL:URL? = nil) {
+        self.approvalID=approvalID; self.path=path; self.bundleID=bundleID
+        self.navigationURL=navigationURL
+    }
     var valid: Bool {
         let url = URL(fileURLWithPath: path)
         let restricted: Set<String> = ["com.apple.loginwindow","com.apple.SecurityAgent","com.apple.authorizationhost",
@@ -69,6 +101,14 @@ struct NativeLaunchReconciliation: Equatable {
     func running(expectedID: String) -> [NativeProcessIdentity]?
     func foregroundPID() -> pid_t?
     func openBackground(path: String, completion: @escaping @MainActor (NativeProcessIdentity?) -> Void)
+    func openURLBackground(_ url: URL, path: String, completion: @escaping @MainActor (NativeProcessIdentity?) -> Void)
+}
+
+extension NativeWorkspaceProbing {
+    // Legacy/mock implementations cannot silently fall back to an app launch.
+    func openURLBackground(_ url: URL, path: String, completion: @escaping @MainActor (NativeProcessIdentity?) -> Void) {
+        completion(nil)
+    }
 }
 
 @MainActor final class NativeWorkspaceProbe: NativeWorkspaceProbing {
@@ -98,6 +138,14 @@ struct NativeLaunchReconciliation: Equatable {
             DispatchQueue.main.async { completion(error == nil ? app.flatMap(Self.identity) : nil) }
         }
     }
+    func openURLBackground(_ url: URL, path: String, completion: @escaping @MainActor (NativeProcessIdentity?) -> Void) {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.createsNewApplicationInstance = false
+        NSWorkspace.shared.open([url], withApplicationAt:URL(fileURLWithPath:path),configuration:config) { app,error in
+            DispatchQueue.main.async { completion(error == nil ? app.flatMap(Self.identity) : nil) }
+        }
+    }
 }
 
 @MainActor final class NativeLaunchExecutor {
@@ -113,14 +161,31 @@ struct NativeLaunchReconciliation: Equatable {
         self.probe = probe; self.held = held; self.scheduleTimeout = scheduleTimeout
     }
     func launch(_ approved: ReviewedNativeApp,
+                navigationURL: URL? = nil,
                 onDrained: ((NativeLaunchDrainReceipt) -> Void)? = nil,
                 completion: @escaping (NativeLaunchResult) -> Void) {
         guard !held() else { completion(.blocked(.held)); return }
         guard !inFlight, !consumed.contains(approved.approvalID), consumed.count < 256 else {
             completion(.blocked(.alreadyUsed)); return
         }
-        guard approved.valid, probe.bundleID(at:approved.path) == approved.bundleID else {
+        guard approved.valid, approved.navigationURL?.absoluteString == navigationURL?.absoluteString,
+              probe.bundleID(at:approved.path) == approved.bundleID else {
             completion(.blocked(.invalidSelection)); return
+        }
+        if let url = navigationURL {
+            // The reviewed literal browser flow performs the full syntax check.
+            // This action boundary additionally refuses arbitrary app targets,
+            // non-HTTPS and embedded URL credentials; no generic URL dispatch.
+            let allowed: [String:String] = [
+                "com.google.Chrome":"/Applications/Google Chrome.app",
+                "org.mozilla.firefox":"/Applications/Firefox.app",
+                "com.microsoft.edgemac":"/Applications/Microsoft Edge.app",
+                "com.brave.Browser":"/Applications/Brave Browser.app"
+            ]
+            guard allowed[approved.bundleID] == approved.path,
+                  NativeBrowserAddress.verifiedHTTPS(url.absoluteString)?.absoluteString == url.absoluteString else {
+                completion(.blocked(.invalidSelection)); return
+            }
         }
         consumed.insert(approved.approvalID)
         guard let matching = probe.running(expectedID:approved.bundleID),
@@ -130,12 +195,14 @@ struct NativeLaunchReconciliation: Equatable {
         guard matching.count <= 1 else { completion(.blocked(.ambiguous)); return }
         if let prior = matching.first {
             guard prior.path == approved.path else { completion(.blocked(.wrongTarget)); return }
-            completion(.reused(prior)); return
+            if navigationURL == nil { completion(.reused(prior)); return }
         }
         guard let priorFront = probe.foregroundPID(), priorFront > 0, !held(),
               probe.bundleID(at:approved.path) == approved.bundleID else { completion(.blocked(.unknown)); return }
         // Fresh observation before one launch, no implicit retry even on error.
-        guard probe.running(expectedID:approved.bundleID) == [] else {
+        guard probe.running(expectedID:approved.bundleID) == matching,
+              probe.foregroundPID() == priorFront, !held(),
+              probe.bundleID(at:approved.path) == approved.bundleID else {
             completion(.blocked(.changed)); return
         }
         inFlight = true
@@ -147,7 +214,7 @@ struct NativeLaunchReconciliation: Equatable {
             // Do not unlock on timeout; the actual launch may still be in flight.
             completion(.blocked(.uncertainEffect))
         }
-        probe.openBackground(path:approved.path) { [weak self] returned in
+        let callback: @MainActor (NativeProcessIdentity?) -> Void = { [weak self] returned in
             guard let self, !actualCallbackObserved else { return }
             actualCallbackObserved = true
             self.inFlight = false // actual launch completion, not timeout
@@ -166,11 +233,17 @@ struct NativeLaunchReconciliation: Equatable {
             }
             guard !delivered else { return }; delivered = true
             guard let returned, returned.bundleID == approved.bundleID, returned.path == approved.path,
+                  matching.isEmpty || matching == [returned],
                   self.probe.running(expectedID:approved.bundleID) == [returned],
                   self.probe.foregroundPID() == priorFront, !self.held() else {
                 completion(.blocked(.uncertainEffect)); return
             }
             completion(.launched(returned))
+        }
+        if let url = navigationURL {
+            probe.openURLBackground(url,path:approved.path,completion:callback)
+        } else {
+            probe.openBackground(path:approved.path,completion:callback)
         }
     }
 

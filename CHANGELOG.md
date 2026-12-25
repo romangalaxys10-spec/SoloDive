@@ -2,6 +2,19 @@
 
 The companion tracks changes separately from its external Agent! dependency.
 
+## 0.3.0-preview.3 — candidate, unreleased
+
+### Added
+- Typed text-only chat can be selected directly in the setup wizard without granting Accessibility. Desktop control and global hotkey setup remain gated, and text-only AI requests still require separate provider review.
+- Explicit reviewed HTTPS address handoff to an exact supported browser, separate from general browser automation. Each request requires fresh approval for both the literal URL and chosen browser. Completion confirms a native handoff only, not page loading or contents. See `docs/browser-navigation.md`.
+
+### Changed
+- Desktop startup shows the app’s own missing-permission wizard once rather than triggering the system prompt automatically; explicit user action opens ordinary Accessibility settings.
+- Provider billing classification is endpoint-specific: the exact documented Z.AI coding-plan HTTPS endpoint is distinct from general API and other endpoints. Other destinations require explicit external/paid consent and bounded cost policy. Existing configuration alone does not authorize a request.
+
+### Verification
+- Candidate source and synthetic/native-view tests are not live browser, provider, upstream or desktop certification. Exact release revision and artifact checksums remain subject to release verification.
+
 ## 0.3.0-preview.2 — 2026-12-25
 
 ### Added after live preview feedback

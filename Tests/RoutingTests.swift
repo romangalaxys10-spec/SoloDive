@@ -35,7 +35,7 @@ struct RoutingTmp {
 func makeZaiProfile() -> ProviderProfile {
     ProviderProfile(
         id: "zai", name: "Z.ai fake", enabled: true,
-        endpoint: "https://api.z.ai/v1", models: ["glm-5.3-flash", "fixture-alternate-model"],
+        endpoint: "https://api.z.ai/api/coding/paas/v4", models: ["glm-5.3-flash", "fixture-alternate-model"],
         defaultModel: "glm-5.3-flash", paidOptIn: false, externalOptIn: false,
         keyService: "provider.zai", needsKey: false,
         lastError: nil, lastFallbackReason: nil, activeRoute: nil
@@ -46,7 +46,7 @@ func makeAgnesProfile() -> ProviderProfile {
     ProviderProfile(
         id: "agnes", name: "Agnes fake", enabled: true,
         endpoint: "https://apihub.agnes-ai.com/v1", models: ["agnes-3.0-flash"],
-        defaultModel: "agnes-3.0-flash", paidOptIn: false, externalOptIn: true,
+        defaultModel: "agnes-3.0-flash", paidOptIn: true, externalOptIn: true,
         keyService: "provider.agnes", needsKey: false,
         lastError: nil, lastFallbackReason: nil, activeRoute: nil
     )
@@ -75,8 +75,8 @@ func makePairStore(_ tmp: RoutingTmp) -> ProviderStore {
         RoutePair(providerID: "agnes", model: "agnes-3.0-flash"),
     ])
     store.setMain(providerID: "zai", model: "glm-5.3-flash")
-    store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
-    store.approve(endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model", costPerCall: 0.001)
+    store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
+    store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "fixture-alternate-model", costPerCall: 0.001)
     store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0.001)
     return store
 }
@@ -107,23 +107,23 @@ func runOfflineTransportTests(_ t: RoutingRecorder) {
         MockResponse(code: 429, body: "r2", retryAfter: nil),
         MockResponse(code: 200, body: "ok", retryAfter: nil),
     ])
-    t.check("seq-1", seq.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k").code == 429)
-    t.check("seq-2", seq.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k").code == 429)
-    t.check("seq-3", seq.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k").code == 200)
-    t.check("seq-exhausted-fallthrough", seq.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k").code == 200)
+    t.check("seq-1", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k").code == 429)
+    t.check("seq-2", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k").code == 429)
+    t.check("seq-3", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k").code == 200)
+    t.check("seq-exhausted-fallthrough", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k").code == 200)
 
     // Call log: no prompt, no key, keyPresent Bool only.
     let logOT = OfflineTransport()
     logOT.script("glm-5.3-flash", MockResponse(code: 200, body: "ok", retryAfter: nil))
-    _ = logOT.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "UNIQUE-PROMPT-SHOULD-NOT-LOG", key: "UNIQUE-KEY-SHOULD-NOT-LOG")
+    _ = logOT.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "UNIQUE-PROMPT-SHOULD-NOT-LOG", key: "UNIQUE-KEY-SHOULD-NOT-LOG")
     let dump = logOT.calls.map { "\($0)" }.joined(separator: ";")
     t.check("ot-log-no-prompt", !dump.contains("UNIQUE-PROMPT-SHOULD-NOT-LOG"), dump)
     t.check("ot-log-no-key", !dump.contains("UNIQUE-KEY-SHOULD-NOT-LOG"), dump)
     t.check("ot-log-keypresent", logOT.calls.first?.keyPresent == true)
-    t.check("ot-log-endpoint", logOT.calls.first?.endpoint == "https://api.z.ai/v1")
+    t.check("ot-log-endpoint", logOT.calls.first?.endpoint == "https://api.z.ai/api/coding/paas/v4")
     t.check("ot-log-model", logOT.calls.first?.model == "glm-5.3-flash")
     t.check("ot-log-nokeycase", {
-        _ = logOT.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: nil)
+        _ = logOT.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: nil)
         return logOT.calls.last?.keyPresent == false
     }())
 
@@ -131,11 +131,11 @@ func runOfflineTransportTests(_ t: RoutingRecorder) {
     let cancelOT = OfflineTransport()
     cancelOT.script("m", MockResponse(code: 200, body: "should-not-deliver", retryAfter: nil))
     cancelOT.onSend = { [weak cancelOT] _, _ in cancelOT?.cancel() }
-    let inFlight = cancelOT.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k")
+    let inFlight = cancelOT.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k")
     t.check("ot-inflight-cancel", inFlight.code == OfflineTransport.cancelledCode && inFlight.body == "cancelled", "\(inFlight)")
     t.check("ot-inflight-not-200", inFlight.code != 200)
     t.check("ot-inflight-flag", cancelOT.calls.first?.cancelledInFlight == true)
-    t.check("ot-after-cancel-refused", cancelOT.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k").code == OfflineTransport.cancelledCode)
+    t.check("ot-after-cancel-refused", cancelOT.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k").code == OfflineTransport.cancelledCode)
     t.check("ot-cancel-no-200-leak", cancelOT.calls.allSatisfy { $0.cancelledInFlight })
 
     // Bounded retryAfter: 30s script must not sleep 30s.
@@ -143,7 +143,7 @@ func runOfflineTransportTests(_ t: RoutingRecorder) {
     sleepOT.sleepOnRetryAfter = true
     sleepOT.script("m", MockResponse(code: 429, body: "rate", retryAfter: 30))
     let t0 = Date()
-    _ = sleepOT.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k")
+    _ = sleepOT.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k")
     let dt = Date().timeIntervalSince(t0)
     t.check("ot-retryafter-bounded", dt < 0.25, "dt=\(dt)s (cap \(OfflineTransport.maxSleepSeconds)s)")
     t.check("ot-maxsleep-cap", OfflineTransport.maxSleepSeconds <= 0.05)
@@ -152,7 +152,7 @@ func runOfflineTransportTests(_ t: RoutingRecorder) {
     let nosleep = OfflineTransport()
     nosleep.script("m", MockResponse(code: 429, body: "rate", retryAfter: 30))
     let t1 = Date()
-    _ = nosleep.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k")
+    _ = nosleep.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k")
     t.check("ot-default-nosleep", Date().timeIntervalSince(t1) < 0.05, "dt=\(Date().timeIntervalSince(t1))")
 
     // Thread-safe parallel sends.
@@ -163,7 +163,7 @@ func runOfflineTransportTests(_ t: RoutingRecorder) {
     for i in 0..<32 {
         group.enter()
         q.async {
-            _ = par.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p\(i)", key: "k")
+            _ = par.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p\(i)", key: "k")
             group.leave()
         }
     }
@@ -207,7 +207,7 @@ func runLiveStillBlockedTests(_ t: RoutingRecorder) {
     }
 
     // Direct stub send is still 599 fail-closed.
-    let stubSend = (rt.route.transport as? LiveTransportStub)?.send(endpoint: "https://api.z.ai/v1", model: "m", prompt: "p", key: "k")
+    let stubSend = (rt.route.transport as? LiveTransportStub)?.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m", prompt: "p", key: "k")
     t.check("live-stub-599", stubSend?.code == 599 && stubSend?.body == "live transport not authorized", "\(String(describing: stubSend))")
 
     // Swarm default Single; analyze refuses.
@@ -248,7 +248,7 @@ func runOfflineRuntimeTests(_ t: RoutingRecorder) {
         t.check("off-ok-primary", false, "gen=\(gen)")
     }
     t.check("off-one-send", ot.calls.count == 1, "n=\(ot.calls.count)")
-    t.check("off-send-planhost", ot.calls.first?.endpoint == "https://api.z.ai/v1")
+    t.check("off-send-planhost", ot.calls.first?.endpoint == "https://api.z.ai/api/coding/paas/v4")
 
     // Consent still required: disabled main with no enabled fallback is not sent to.
     // (Pair store still has agnes enabled; a disabled main must not be the send target.)
@@ -257,7 +257,7 @@ func runOfflineRuntimeTests(_ t: RoutingRecorder) {
     _ = disStore.setKey("fake-zai-key-DO-NOT-LOG", for: "zai")
     disStore.setMain(providerID: "zai", model: "glm-5.3-flash")
     disStore.setFallbacks([])
-    disStore.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
+    disStore.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
     disStore.setEnabled("zai", false)
     let otDis = OfflineTransport()
     let rtDis = SoloDiveRuntime.offline(store: disStore, transport: otDis)
@@ -276,7 +276,7 @@ func runOfflineRuntimeTests(_ t: RoutingRecorder) {
     let noKeyStore = ProviderStore(url: tmp.url("nokey.json"), secrets: MockSecretStore(), home: URL(fileURLWithPath: tmp.root))
     noKeyStore.upsert(makeZaiProfile())
     noKeyStore.setMain(providerID: "zai", model: "glm-5.3-flash")
-    noKeyStore.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
+    noKeyStore.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
     let otNK = OfflineTransport()
     let rtNK = SoloDiveRuntime.offline(store: noKeyStore, transport: otNK)
     let genNK = rtNK.startGeneration()
@@ -457,7 +457,7 @@ func runCancelTests(_ t: RoutingRecorder) {
     _ = single.setKey("fake-zai-key-DO-NOT-LOG", for: "zai")
     single.setMain(providerID: "zai", model: "glm-5.3-flash")
     single.setFallbacks([])
-    single.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
+    single.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
 
     let otMid = OfflineTransport()
     otMid.script("glm-5.3-flash", MockResponse(code: 200, body: "should-not-deliver", retryAfter: nil))
@@ -507,7 +507,7 @@ func runCancelTests(_ t: RoutingRecorder) {
     otPlan.script("glm-5.3-flash", MockResponse(code: 200, body: "planner north", retryAfter: nil))
     otPlan.script("agnes-3.0-flash", MockResponse(code: 200, body: "reviewer south", retryAfter: nil))
     otPlan.cancelAfterCompletedSends = 1
-    let rtPlan = SoloDiveRuntime.offline(store: store, transport: otPlan)
+    let rtPlan = SoloDiveRuntime.offline(store: store, transport: otPlan, budget: OfflineBudget(maxSteps: 6, tokenCap: 50_000, costCap: 10, timeCapMs: 5000))
     var actionCalled = false
     let swarm = rtPlan.makeSwarmEngine(
         mode: .swarm,
@@ -539,7 +539,7 @@ func runSwarmTests(_ t: RoutingRecorder) {
     let ot = OfflineTransport()
     ot.script("glm-5.3-flash", MockResponse(code: 429, body: "rate", retryAfter: 5))
     ot.script("agnes-3.0-flash", MockResponse(code: 200, body: "reviewer only", retryAfter: nil))
-    let rt = SoloDiveRuntime.offline(store: store, transport: ot)
+    let rt = SoloDiveRuntime.offline(store: store, transport: ot, budget: OfflineBudget(maxSteps: 6, tokenCap: 50_000, costCap: 10, timeCapMs: 5000))
     let swarm = rt.makeSwarmEngine(
         mode: .swarm,
         bindings: [
@@ -561,7 +561,7 @@ func runSwarmTests(_ t: RoutingRecorder) {
     let otRev = OfflineTransport()
     otRev.script("glm-5.3-flash", MockResponse(code: 200, body: "planner ok", retryAfter: nil))
     otRev.script("agnes-3.0-flash", MockResponse(code: 429, body: "rate", retryAfter: 5))
-    let rtRev = SoloDiveRuntime.offline(store: store, transport: otRev)
+    let rtRev = SoloDiveRuntime.offline(store: store, transport: otRev, budget: OfflineBudget(maxSteps: 6, tokenCap: 50_000, costCap: 10, timeCapMs: 5000))
     let swarmRev = rtRev.makeSwarmEngine(
         mode: .swarm,
         bindings: [
@@ -579,7 +579,7 @@ func runSwarmTests(_ t: RoutingRecorder) {
     let otBoth = OfflineTransport()
     otBoth.script("glm-5.3-flash", MockResponse(code: 429, body: "rate", retryAfter: nil))
     otBoth.script("agnes-3.0-flash", MockResponse(code: 503, body: "unavail", retryAfter: nil))
-    let rtBoth = SoloDiveRuntime.offline(store: store, transport: otBoth)
+    let rtBoth = SoloDiveRuntime.offline(store: store, transport: otBoth, budget: OfflineBudget(maxSteps: 6, tokenCap: 50_000, costCap: 10, timeCapMs: 5000))
     var actionBoth = false
     let swarmBoth = rtBoth.makeSwarmEngine(
         mode: .swarm,

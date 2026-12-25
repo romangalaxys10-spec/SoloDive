@@ -131,7 +131,7 @@ enum ProvidersSummary {
                 return "\(profile.name) needs a secure HTTPS address. Local HTTP is not supported."
             }
             guard profile.externalOptIn else { return "To use \(profile.name) for text-only AI, allow external text requests in Keys & options." }
-            let plan = EndpointPolicy.isPlanHost(ep.host) && (ep.port ?? 443) == 443
+            let plan = EndpointPolicy.isPlanEndpoint(ep)
             guard plan || profile.paidOptIn else { return "To use \(profile.name) for text-only AI, review paid requests in Keys & options." }
             guard s.secrets.get(account: ProviderStore.endpointBindingAccount(profile.id)) == profile.endpoint,
                   !profile.needsKey else { return "To use \(profile.name) for text-only AI, add or re-enter its API key in Keys & options." }

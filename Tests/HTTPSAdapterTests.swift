@@ -241,7 +241,7 @@ func makeZAIProfile() -> ProviderProfile {
         id: "zai",
         name: "Z.ai fake (activation only, NEVER sent)",
         enabled: true,
-        endpoint: "https://api.z.ai/v1",
+        endpoint: "https://api.z.ai/api/coding/paas/v4",
         models: ["glm-5.3-flash"],
         defaultModel: "glm-5.3-flash",
         paidOptIn: false,
@@ -267,7 +267,7 @@ func makeHTTPSStore() -> ProviderStore {
     _ = store.setKey("fixture-only-not-a-real-credential-02", for: "zai")
     store.approve(endpoint: "https://stub.test/v1", model: "stub-model", costPerCall: 0.01)
     store.approve(endpoint: "https://stub.test/v1", model: "other-model", costPerCall: 0.01)
-    store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.0)
+    store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.0)
     return store
 }
 
@@ -351,11 +351,11 @@ func runActivateConsentTests(_ t: HTTPSRecorder) {
 
     // Plan host activation is allowed with costCap 0. NEVER send in this test.
     let d = HTTPSRoundTripTransport(store: store, costCap: 0)
-    let planOK = d.activateConsent(destination: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.0)
+    let planOK = d.activateConsent(destination: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.0)
     t.check("act-plan-host-ok", planOK == true, "deny=\(d.lastDeny ?? "nil")")
     t.check("act-plan-host-enabled", d.enabled == true)
     t.check("act-plan-host-no-spend", StubURLProtocol.count == 0, "n=\(StubURLProtocol.count)")
-    t.check("act-plan-host-not-stub", d.activatedEndpoint == "https://api.z.ai/v1")
+    t.check("act-plan-host-not-stub", d.activatedEndpoint == "https://api.z.ai/api/coding/paas/v4")
     d.disable()
     t.check("act-plan-disable", d.enabled == false && d.activatedEndpoint == nil)
 
@@ -883,7 +883,7 @@ func runNoLiveHostTests(_ t: HTTPSRecorder) {
     // refuses any host that is not stub.test, so a wiring mistake cannot
     // silently become a real request.
     StubURLProtocol.reset()
-    t.check("stub-canInit-zai-false", StubURLProtocol.canInit(with: URLRequest(url: URL(string: "https://api.z.ai/v1/chat/completions")!)) == false)
+    t.check("stub-canInit-zai-false", StubURLProtocol.canInit(with: URLRequest(url: URL(string: "https://api.z.ai/api/coding/paas/v4/chat/completions")!)) == false)
     t.check("stub-canInit-stub-true", StubURLProtocol.canInit(with: URLRequest(url: URL(string: "https://stub.test/v1/chat/completions")!)) == true)
     t.check("stub-canInit-evil-false", StubURLProtocol.canInit(with: URLRequest(url: URL(string: "https://evil.test/x")!)) == false)
 

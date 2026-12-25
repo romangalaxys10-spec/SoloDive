@@ -376,10 +376,10 @@ func runRouteWireTests() -> Int32 {
         let store = freshStore("pair")
         store.upsert(mkProfile(
             id: "zai", name: "Z.ai fake",
-            endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash"))
+            endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash"))
         store.upsert(mkProfile(
             id: "agnes", name: "Agnes fake",
-            endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash"))
+            endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", paid:true, ext:true))
         _ = store.setKey("fake-zai-key-DO-NOT-LOG", for: "zai")
         _ = store.setKey("fake-agnes-key-DO-NOT-LOG", for: "agnes")
         store.setMain(providerID: "zai", model: "glm-5.3-flash")
@@ -387,11 +387,12 @@ func runRouteWireTests() -> Int32 {
             RoutePair(providerID: "zai", model: "glm-5.3-flash"),
             RoutePair(providerID: "agnes", model: "agnes-3.0-flash"),
         ])
-        store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0)
-        store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0)
+        store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0)
+        store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0.01)
         return store
     }
 
+    let paidFixtureBudget=OfflineBudget(maxSteps: 6, tokenCap: 20_000, costCap: 1, timeCapMs: 5000)
     // --- explicit chain order ---
     let pairStore = makeZaiAgnesStore()
     let chain = RouteWire.explicitChain(pairStore)
@@ -408,9 +409,9 @@ func runRouteWireTests() -> Int32 {
     // No implicit append: third enabled profile is not in the chain.
     pairStore.upsert(mkProfile(
         id: "extra", name: "Extra fake",
-        endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model"))
+        endpoint: "https://api.z.ai/api/coding/paas/v4", model: "fixture-alternate-model"))
     _ = pairStore.setKey("fake-extra-key-DO-NOT-LOG", for: "extra")
-    pairStore.approve(endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model", costPerCall: 0)
+    pairStore.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "fixture-alternate-model", costPerCall: 0)
     check("chain-no-implicit-append", RouteWire.explicitChain(pairStore).count == 2,
           "\(RouteWire.explicitChain(pairStore))")
 
@@ -419,7 +420,7 @@ func runRouteWireTests() -> Int32 {
     check("factory-nostore-optin-off-nil", RouteWire.textOnlyRuntime() == nil)
     check("shared-store-off-nil", RouteWire.sharedStoreIfOptedIn() == nil)
 
-    let w = RouteWire.textOnlyRuntime(store: pairStore, transport: OfflineTransport())
+    let w = RouteWire.textOnlyRuntime(store: pairStore, transport: OfflineTransport(), budget:paidFixtureBudget)
     check("factory-injected-store-on", w != nil)
     if let w {
         check("factory-can-route", w.canRoute, w.blockedWhy ?? "nil")
@@ -443,9 +444,9 @@ func runRouteWireTests() -> Int32 {
     let unselected = freshStore("unselected")
     unselected.upsert(mkProfile(
         id: "zai", name: "Z.ai fake",
-        endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash"))
+        endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash"))
     _ = unselected.setKey("fake-zai-key-DO-NOT-LOG", for: "zai")
-    unselected.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0)
+    unselected.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0)
     check("factory-no-intent-nil", RouteWire.textOnlyRuntime(store: unselected) == nil)
     check("unselected-not-routable", !TextOnlyTaskEngine.hasRoutableProfile(unselected)
           || unselected.store.mainProviderID == nil)
@@ -454,7 +455,7 @@ func runRouteWireTests() -> Int32 {
     let revokedDisable = makeZaiAgnesStore()
     revokedDisable.setEnabled("zai", false)
     revokedDisable.setEnabled("agnes", false)
-    if let wdis = RouteWire.textOnlyRuntime(store: revokedDisable) {
+    if let wdis = RouteWire.textOnlyRuntime(store: revokedDisable, budget:paidFixtureBudget) {
         check("revoke-disable-blocked", !wdis.canRoute, wdis.blockedWhy ?? "nil")
         check("revoke-disable-why", (wdis.blockedWhy ?? "").contains("no enabled providers"),
               wdis.blockedWhy ?? "nil")
@@ -472,11 +473,11 @@ func runRouteWireTests() -> Int32 {
     let defStore = RouteWire.loadMockStore()
     defStore.upsert(mkProfile(
         id: "zai", name: "Z.ai fake",
-        endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash"))
+        endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash"))
     _ = defStore.setKey("fake-zai-key-DO-NOT-LOG", for: "zai")
     defStore.setMain(providerID: "zai", model: "glm-5.3-flash")
     defStore.setFallbacks([RoutePair(providerID: "zai", model: "glm-5.3-flash")])
-    defStore.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0)
+    defStore.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0)
     check("defstore-ready-when-optin",
           RouteWire.textOnlyRuntime(store: defStore, optedIn: true)?.canRoute == true)
 
@@ -512,6 +513,7 @@ func runRouteWireTests() -> Int32 {
     // --- ordered fallback zai → agnes THROUGH the text-only engine ---
     let fbStore = makeZaiAgnesStore()
     let eFb = TextOnlyTaskEngine()
+    eFb.budget=paidFixtureBudget
     eFb.store = fbStore
     eFb.fakeDelaySeconds = 0
     let otFb = OfflineTransport()
@@ -532,7 +534,7 @@ func runRouteWireTests() -> Int32 {
     check("fallback-no-same-model-retry",
           otFb.calls.filter { $0.model == "glm-5.3-flash" }.count == 1)
     check("fallback-endpoints",
-          otFb.calls.first?.endpoint == "https://api.z.ai/v1"
+          otFb.calls.first?.endpoint == "https://api.z.ai/api/coding/paas/v4"
           && otFb.calls.last?.endpoint == "https://apihub.agnes-ai.com/v1")
     check("fallback-no-tools", outFb.toolWriteCount == 0)
     check("fallback-not-cancelled", !outFb.cancelled)
@@ -546,6 +548,7 @@ func runRouteWireTests() -> Int32 {
         RoutePair(providerID: "zai", model: "glm-5.3-flash"),
     ])
     let eRev = TextOnlyTaskEngine()
+    eRev.budget=paidFixtureBudget
     eRev.store = revStore
     eRev.fakeDelaySeconds = 0
     let otRev = OfflineTransport()
@@ -562,6 +565,7 @@ func runRouteWireTests() -> Int32 {
     // Both fail → exhausted, typed blocked, no fake ok, no extra same-model retry.
     let bothStore = makeZaiAgnesStore()
     let eBoth = TextOnlyTaskEngine()
+    eBoth.budget=paidFixtureBudget
     eBoth.store = bothStore
     eBoth.fakeDelaySeconds = 0
     let otBoth = OfflineTransport()
@@ -578,6 +582,7 @@ func runRouteWireTests() -> Int32 {
     // 401 stops the chain: no agnes spend after zai auth failure.
     let authStore = makeZaiAgnesStore()
     let eAuth = TextOnlyTaskEngine()
+    eAuth.budget=paidFixtureBudget
     eAuth.store = authStore
     eAuth.fakeDelaySeconds = 0
     let otAuth = OfflineTransport()
@@ -593,7 +598,7 @@ func runRouteWireTests() -> Int32 {
     // fallback carries. The revoked pair is never sent to.
     let keyStore = makeZaiAgnesStore()
     keyStore.secrets.delete(account: keyStore.keyAccount("zai"))
-    if let wk = RouteWire.textOnlyRuntime(store: keyStore) {
+    if let wk = RouteWire.textOnlyRuntime(store: keyStore, budget:paidFixtureBudget) {
         check("revoke-key-agnes-carries-factory", wk.canRoute,
               "why=\(wk.blockedWhy ?? "nil") readies=\(wk.readies)")
         check("revoke-key-readiness-zai-missing",
@@ -604,6 +609,7 @@ func runRouteWireTests() -> Int32 {
         check("revoke-key-agnes-carries-factory", false, "nil wiring")
     }
     let eKey = TextOnlyTaskEngine()
+    eKey.budget=paidFixtureBudget
     eKey.store = keyStore
     eKey.fakeDelaySeconds = 0
     let otKey = OfflineTransport()
@@ -622,7 +628,7 @@ func runRouteWireTests() -> Int32 {
     let noKeyChain = makeZaiAgnesStore()
     noKeyChain.secrets.delete(account: noKeyChain.keyAccount("zai"))
     noKeyChain.secrets.delete(account: noKeyChain.keyAccount("agnes"))
-    if let wn = RouteWire.textOnlyRuntime(store: noKeyChain) {
+    if let wn = RouteWire.textOnlyRuntime(store: noKeyChain, budget:paidFixtureBudget) {
         check("revoke-both-keys-blocked", !wn.canRoute, wn.blockedWhy ?? "nil")
         check("revoke-both-keys-missing-key",
               (wn.blockedWhy ?? "").contains("missingKey"),
@@ -631,6 +637,7 @@ func runRouteWireTests() -> Int32 {
         check("revoke-both-keys-blocked", false, "nil wiring")
     }
     let eNoKey = TextOnlyTaskEngine()
+    eNoKey.budget=paidFixtureBudget
     eNoKey.store = noKeyChain
     eNoKey.fakeDelaySeconds = 0
     let otNoKey = OfflineTransport()
@@ -648,7 +655,7 @@ func runRouteWireTests() -> Int32 {
     let apprStore = makeZaiAgnesStore()
     apprStore.store.approved.removeAll()
     _ = apprStore.save()
-    if let wa = RouteWire.textOnlyRuntime(store: apprStore) {
+    if let wa = RouteWire.textOnlyRuntime(store: apprStore, budget:paidFixtureBudget) {
         check("revoke-approve-blocked", !wa.canRoute, wa.blockedWhy ?? "nil")
         check("revoke-approve-missing-consent",
               (wa.blockedWhy ?? "").contains("missingConsent"),
@@ -657,6 +664,7 @@ func runRouteWireTests() -> Int32 {
         check("revoke-approve-blocked", false, "nil wiring")
     }
     let eAp = TextOnlyTaskEngine()
+    eAp.budget=paidFixtureBudget
     eAp.store = apprStore
     eAp.fakeDelaySeconds = 0
     let otAp = OfflineTransport()
@@ -672,7 +680,7 @@ func runRouteWireTests() -> Int32 {
     // Disable main only: agnes fallback still routes (ordered, not veto).
     let disMain = makeZaiAgnesStore()
     disMain.setEnabled("zai", false)
-    if let wd = RouteWire.textOnlyRuntime(store: disMain) {
+    if let wd = RouteWire.textOnlyRuntime(store: disMain, budget:paidFixtureBudget) {
         check("disable-main-agnes-ready", wd.canRoute, wd.blockedWhy ?? "nil")
         check("disable-main-chain-agnes-only",
               wd.chain == [RoutePair(providerID: "agnes", model: "agnes-3.0-flash")],
@@ -727,13 +735,15 @@ func runRouteWireTests() -> Int32 {
         check("budget-positive-ready", false, "nil wiring")
     }
 
-    // Plan host + costCap 0 is ready (default OfflineBudget does not block zai/agnes).
+    // Exact plan endpoint + costCap 0 is ready (Z.AI only; paid fallback unavailable without budget).
     check("plan-host-cap-zero-ready",
           RouteWire.textOnlyRuntime(store: makeZaiAgnesStore())?.canRoute == true)
 
     // --- swarm advisory: no tool write, one executor, stop, budget ---
     let swStore = makeZaiAgnesStore()
     let eSw = TextOnlyTaskEngine()
+    eSw.budget=paidFixtureBudget
+    eSw.swarmCaps.costCap=1
     eSw.store = swStore
     eSw.swarmMode = .swarm
     eSw.fakeDelaySeconds = 0
@@ -756,6 +766,7 @@ func runRouteWireTests() -> Int32 {
 
     // Default Single never orchestrates, even with a ready store.
     let eSingle = TextOnlyTaskEngine()
+    eSingle.budget=paidFixtureBudget
     eSingle.store = makeZaiAgnesStore()
     eSingle.fakeDelaySeconds = 0
     let otSingle = OfflineTransport()
@@ -777,6 +788,7 @@ func runRouteWireTests() -> Int32 {
 
     // Swarm stop before start: cancelled, no tool write, no fake ok.
     let eSwStop = TextOnlyTaskEngine()
+    eSwStop.budget=paidFixtureBudget
     eSwStop.store = makeZaiAgnesStore()
     eSwStop.swarmMode = .swarm
     eSwStop.fakeDelaySeconds = 0
@@ -791,6 +803,7 @@ func runRouteWireTests() -> Int32 {
 
     // Swarm budget: token/cost caps are reserved; planner 401 stops with no action.
     let eSwAuth = TextOnlyTaskEngine()
+    eSwAuth.budget=paidFixtureBudget
     eSwAuth.store = makeZaiAgnesStore()
     eSwAuth.swarmMode = .swarm
     eSwAuth.fakeDelaySeconds = 0
@@ -804,6 +817,7 @@ func runRouteWireTests() -> Int32 {
     // No replay: second runOnce is a new synthesis, not a cached planner text,
     // and still zero tool writes. Different prompt → different text.
     let eSw2 = TextOnlyTaskEngine()
+    eSw2.budget=paidFixtureBudget
     eSw2.store = makeZaiAgnesStore()
     eSw2.swarmMode = .swarm
     eSw2.fakeDelaySeconds = 0
@@ -865,7 +879,7 @@ func runRouteWireTests() -> Int32 {
     check("readiness-offline-text", ProviderReadiness.offline.columnText == "Offline")
     check("readiness-blocked-text", ProviderReadiness.blocked(reason: "x").columnText == "Blocked")
     check("readiness-live-disabled", {
-        let w = RouteWire.textOnlyRuntime(store: makeZaiAgnesStore())!
+        let w = RouteWire.textOnlyRuntime(store: makeZaiAgnesStore(), budget:paidFixtureBudget)!
         // Simulate a live stub transport kind: readiness must not be .ready.
         let r = ProviderReadiness.evaluate(
             pair: w.chain[0],

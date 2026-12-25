@@ -407,7 +407,9 @@ struct ApprovedEndpoint: Equatable, Codable {
 }
 
 enum EndpointPolicy {
-    static let planHosts: Set<String> = ["api.z.ai", "apihub.agnes-ai.com"]
+    // Z.AI’s documented subscription base URL differs from its metered general
+    // API on the same host. No unverified provider/path inherits this exemption.
+    static let codingPlanPath = "/api/coding/paas/v4"
     static let allowedSchemes: Set<String> = ["https"]
 
     /// https only. No userinfo, query, fragment, credential-bearing URL.
@@ -417,26 +419,30 @@ enum EndpointPolicy {
               allowedSchemes.contains(scheme),
               let host = u.host?.lowercased(), !host.isEmpty,
               u.user == nil, u.password == nil,
-              u.query == nil, u.fragment == nil else {
+              u.query == nil, u.fragment == nil,
+              let c = URLComponents(string: raw),
+              c.percentEncodedPath == c.path,
+              !c.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
             return nil
         }
         let port = u.port
-        let path = u.path.isEmpty ? "/" : u.path
+        let path = c.path.isEmpty ? "/" : c.path
         return ApprovedEndpoint(scheme: scheme, host: host, port: port, path: path)
     }
 
-    static func isPlanHost(_ host: String) -> Bool {
-        planHosts.contains(host)
+    static func isPlanEndpoint(_ ep: ApprovedEndpoint) -> Bool {
+        ep.scheme == "https" && ep.host == "api.z.ai" && (ep.port ?? 443) == 443 &&
+            (ep.path == codingPlanPath || ep.path == codingPlanPath + "/")
     }
 
-    /// Consent: enabled + parsed https + (plan host OR both opt-ins) + key present.
+    /// Consent: enabled + parsed https + (exact plan endpoint OR both opt-ins) + key present.
     static func consent(_ p: ProviderProfile, hasKey: Bool, costCap: Double) -> String? {
         guard p.enabled else { return "disabled" }
         guard hasKey else { return "missing key" }
         guard let ep = parse(p.endpoint) else { return "unparsed or insecure endpoint" }
-        let plan = isPlanHost(ep.host)
+        let plan = isPlanEndpoint(ep)
         if !plan {
-            guard p.paidOptIn, p.externalOptIn, costCap > 0 else {
+            guard p.paidOptIn, p.externalOptIn, costCap.isFinite, costCap > 0 else {
                 return "external/paid not opted in or costCap unset"
             }
         }
@@ -547,7 +553,7 @@ final class RouteEngine {
     }
 
     /// Only explicit main + explicit fallbacks. No implicit append of enabled profiles.
-    /// Consent is parsed https + plan host or both opt-ins + key + cost policy.
+    /// Consent is parsed https + exact plan endpoint or both opt-ins + key + cost policy.
     /// 401/403 stop. 429/503/5xx go to the next pair (no same-model retry).
     /// One attempt per pair. Stop/generation checked before and after each send.
     func run(_ req: RouteRequest) -> RouteOutcome {
@@ -592,7 +598,7 @@ final class RouteEngine {
                 lastErr = sanitizedError("insecure or unparsed endpoint")
                 continue
             }
-            let plan = EndpointPolicy.isPlanHost(ep.host)
+            let plan = EndpointPolicy.isPlanEndpoint(ep)
             // Exact approved endpoint+model required. No implicit enabled append.
             guard store.isApproved(endpoint: prof.endpoint, model: pair.model) else {
                 lastErr = sanitizedError("not approved")
@@ -603,7 +609,7 @@ final class RouteEngine {
                 continue
             }
             if !plan {
-                guard prof.paidOptIn, prof.externalOptIn, costCap > 0 else {
+                guard prof.paidOptIn, prof.externalOptIn, costCap.isFinite, costCap > 0 else {
                     lastErr = sanitizedError("unapproved destination (paid/external/cost)")
                     continue
                 }

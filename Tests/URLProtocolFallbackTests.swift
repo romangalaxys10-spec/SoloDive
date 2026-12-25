@@ -281,7 +281,7 @@ func fbZaiProfile() -> ProviderProfile {
     ProviderProfile(
         id: "zai", name: "Z.ai offline fake (NEVER wired to URLProtocol)",
         enabled: true,
-        endpoint: "https://api.z.ai/v1",
+        endpoint: "https://api.z.ai/api/coding/paas/v4",
         models: ["glm-5.3-flash", "fixture-alternate-model"],
         defaultModel: "glm-5.3-flash",
         paidOptIn: false, externalOptIn: false,
@@ -297,7 +297,7 @@ func fbAgnesProfile() -> ProviderProfile {
         endpoint: "https://apihub.agnes-ai.com/v1",
         models: ["agnes-3.0-flash"],
         defaultModel: "agnes-3.0-flash",
-        paidOptIn: false, externalOptIn: false,
+        paidOptIn: true, externalOptIn: true,
         keyService: "provider.agnes", needsKey: false,
         lastError: nil, lastFallbackReason: nil, activeRoute: nil
     )
@@ -373,8 +373,8 @@ func fbMakePlanStore(_ tmp: FallbackTmp) -> ProviderStore {
         RoutePair(providerID: "agnes", model: "agnes-3.0-flash"),
     ])
     store.setMain(providerID: "zai", model: "glm-5.3-flash")
-    store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
-    store.approve(endpoint: "https://api.z.ai/v1", model: "fixture-alternate-model", costPerCall: 0.001)
+    store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
+    store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "fixture-alternate-model", costPerCall: 0.001)
     store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0.001)
     return store
 }
@@ -403,7 +403,7 @@ func runStubFenceTests(_ t: FallbackRecorder) {
 
     t.check("fence-caninit-one", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://one.stub.test/v1/chat/completions")!)))
     t.check("fence-caninit-two", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://two.stub.test/v1/chat/completions")!)))
-    t.check("fence-caninit-zai-false", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://api.z.ai/v1/chat/completions")!)) == false)
+    t.check("fence-caninit-zai-false", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://api.z.ai/api/coding/paas/v4/chat/completions")!)) == false)
     t.check("fence-caninit-agnes-false", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://apihub.agnes-ai.com/v1/chat/completions")!)) == false)
     t.check("fence-caninit-evil-false", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://evil.test/x")!)) == false)
     t.check("fence-caninit-localhost-false", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://localhost/x")!)) == false)
@@ -718,7 +718,7 @@ func runURLProtocolCancelDisabledTests(_ t: FallbackRecorder) {
 
     // Unknown origin through the dual adapter is 599, never a real host.
     FallbackStubProtocol.reset()
-    let rUnknown = mismatch.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI)
+    let rUnknown = mismatch.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI)
     t.check("urlcd-unknown-origin-599", rUnknown.code == 599, "\(rUnknown.code)/\(rUnknown.body)")
     t.check("urlcd-unknown-no-wire", FallbackStubProtocol.count == 0, "n=\(FallbackStubProtocol.count)")
 }
@@ -735,7 +735,7 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
     ot.script("fixture-alternate-model", MockResponse(code: 503, body: "unavail", retryAfter: 5))
     ot.script("agnes-3.0-flash", MockResponse(code: 200, body: "agnes-ok", retryAfter: nil))
     let rec = FbKeyRecordingTransport(ot)
-    let eng = RouteEngine(store: store, transport: rec, costCap: 0)
+    let eng = RouteEngine(store: store, transport: rec, costCap: 10)
     if case .ok(let p, let m, let text) = eng.run(RouteRequest(prompt: fbPROMPT, generation: 1, stop: false)) {
         t.check("otfb-ok-agnes", p == "agnes" && m == "agnes-3.0-flash" && text == "agnes-ok", "p=\(p) m=\(m)")
     } else {
@@ -744,7 +744,7 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
     t.check("otfb-three-sends", ot.calls.count == 3, "n=\(ot.calls.count) models=\(ot.calls.map { $0.model })")
     t.check("otfb-no-same-model-retry", ot.calls.filter { $0.model == "glm-5.3-flash" }.count == 1)
     t.check("otfb-endpoints", ot.calls.map { $0.endpoint } == [
-        "https://api.z.ai/v1", "https://api.z.ai/v1", "https://apihub.agnes-ai.com/v1",
+        "https://api.z.ai/api/coding/paas/v4", "https://api.z.ai/api/coding/paas/v4", "https://apihub.agnes-ai.com/v1",
     ], "\(ot.calls.map { $0.endpoint })")
 
     // Separate keys per provider id, never swapped.
@@ -752,7 +752,7 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
     t.check("otfb-rec-three", sent.count == 3, "n=\(sent.count)")
     t.check("otfb-keys-distinct", fbKEY_ZAI != fbKEY_AGNES)
     if sent.count >= 3 {
-        t.check("otfb-key-zai-flash", sent[0].key == fbKEY_ZAI && sent[0].endpoint == "https://api.z.ai/v1", "\(sent[0])")
+        t.check("otfb-key-zai-flash", sent[0].key == fbKEY_ZAI && sent[0].endpoint == "https://api.z.ai/api/coding/paas/v4", "\(sent[0])")
         t.check("otfb-key-zai-alternate", sent[1].key == fbKEY_ZAI && sent[1].model == "fixture-alternate-model", "\(sent[1])")
         t.check("otfb-key-agnes", sent[2].key == fbKEY_AGNES && sent[2].endpoint == "https://apihub.agnes-ai.com/v1", "\(sent[2])")
         t.check("otfb-no-cross-key", sent[2].key != fbKEY_ZAI && sent[0].key != fbKEY_AGNES)
@@ -768,7 +768,7 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
     otRT.script("glm-5.3-flash", MockResponse(code: 429, body: "rate", retryAfter: nil))
     otRT.script("fixture-alternate-model", MockResponse(code: 503, body: "unavail", retryAfter: nil))
     otRT.script("agnes-3.0-flash", MockResponse(code: 200, body: "agnes-runtime", retryAfter: nil))
-    let rt = SoloDiveRuntime.offline(store: store, transport: otRT)
+    let rt = SoloDiveRuntime.offline(store: store, transport: otRT, budget: OfflineBudget(maxSteps: 6, tokenCap: 20_000, costCap: 10, timeCapMs: 5000))
     let gen = rt.startGeneration()
     if case .ok(let p, let m, let text) = rt.routeOnce(prompt: "p", generation: gen, stop: false) {
         t.check("otfb-runtime-agnes", p == "agnes" && m == "agnes-3.0-flash" && text == "agnes-runtime", "p=\(p) m=\(m)")
@@ -789,7 +789,7 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
     otEx.script("glm-5.3-flash", MockResponse(code: 429, body: "rate", retryAfter: 1))
     otEx.script("fixture-alternate-model", MockResponse(code: 429, body: "rate", retryAfter: 1))
     otEx.script("agnes-3.0-flash", MockResponse(code: 503, body: "down", retryAfter: 1))
-    let rtEx = SoloDiveRuntime.offline(store: store, transport: otEx)
+    let rtEx = SoloDiveRuntime.offline(store: store, transport: otEx, budget: OfflineBudget(maxSteps: 6, tokenCap: 20_000, costCap: 10, timeCapMs: 5000))
     let genEx = rtEx.startGeneration()
     if case .exhausted(let why) = rtEx.routeOnce(prompt: "p", generation: genEx, stop: false) {
         t.check("otfb-exhausted", why.contains("503") || why.contains("HTTP"), why)
@@ -807,7 +807,7 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
         "agnes-3.0-flash": MockResponse(code: 200, body: "unused", retryAfter: nil),
     ]
     let recM = FbKeyRecordingTransport(mt)
-    let engM = RouteEngine(store: store, transport: recM, costCap: 0)
+    let engM = RouteEngine(store: store, transport: recM, costCap: 10)
     let outM = engM.run(RouteRequest(prompt: "p", generation: 1, stop: false))
     if case .ok(let p, let m, let text) = outM {
         t.check("otfb-mock-fall", p == "zai" && m == "fixture-alternate-model" && text == "alternate-mock", "\(outM)")
@@ -825,9 +825,9 @@ func runOfflineFallbackTests(_ t: FallbackRecorder) {
         MockResponse(code: 429, body: "r2", retryAfter: nil),
         MockResponse(code: 200, body: "third", retryAfter: nil),
     ])
-    t.check("otfb-seq-1", seq.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == 429)
-    t.check("otfb-seq-2", seq.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == 429)
-    t.check("otfb-seq-3", seq.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == 200)
+    t.check("otfb-seq-1", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == 429)
+    t.check("otfb-seq-2", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == 429)
+    t.check("otfb-seq-3", seq.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == 200)
     t.check("otfb-seq-log-no-key", !seq.calls.map { "\($0)" }.joined().contains(fbKEY_ZAI))
 }
 
@@ -843,7 +843,7 @@ func runOfflineExhaustCancelDisabledTests(_ t: FallbackRecorder) {
     _ = single.setKey(fbKEY_ZAI, for: "zai")
     single.setMain(providerID: "zai", model: "glm-5.3-flash")
     single.setFallbacks([])
-    single.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
+    single.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
     let otMid = OfflineTransport()
     otMid.script("glm-5.3-flash", MockResponse(code: 200, body: "should-not-deliver", retryAfter: nil))
     otMid.onSend = { [weak otMid] _, _ in otMid?.cancel() }
@@ -857,7 +857,7 @@ func runOfflineExhaustCancelDisabledTests(_ t: FallbackRecorder) {
     t.check("otcd-midrun-one", otMid.calls.count == 1, "n=\(otMid.calls.count)")
     t.check("otcd-midrun-flag", otMid.calls.first?.cancelledInFlight == true)
     t.check("otcd-midrun-isCancelled", otMid.isCancelled)
-    t.check("otcd-after-cancel-refused", otMid.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == OfflineTransport.cancelledCode)
+    t.check("otcd-after-cancel-refused", otMid.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI).code == OfflineTransport.cancelledCode)
 
     // Multi-pair: cancel on first send; later pairs also refused (still logged as cancelled).
     let otMulti = OfflineTransport()
@@ -878,7 +878,7 @@ func runOfflineExhaustCancelDisabledTests(_ t: FallbackRecorder) {
     otAfter.script("glm-5.3-flash", MockResponse(code: 200, body: "first-ok", retryAfter: nil))
     otAfter.cancelAfterCompletedSends = 1
     let recAfter = FbKeyRecordingTransport(otAfter)
-    let engAfter = RouteEngine(store: store, transport: recAfter, costCap: 0)
+    let engAfter = RouteEngine(store: store, transport: recAfter, costCap: 10)
     let outAfter = engAfter.run(RouteRequest(prompt: "p", generation: 1, stop: false))
     // RouteEngine returns .ok from the first 200 before observing later-cancel;
     // SoloDiveRuntime.routeOnce is the collapse point.
@@ -926,7 +926,7 @@ func runOfflineExhaustCancelDisabledTests(_ t: FallbackRecorder) {
     _ = disStore.setKey(fbKEY_ZAI, for: "zai")
     disStore.setMain(providerID: "zai", model: "glm-5.3-flash")
     disStore.setFallbacks([])
-    disStore.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
+    disStore.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
     disStore.setEnabled("zai", false)
     let otDis = OfflineTransport()
     let rtDis = SoloDiveRuntime.offline(store: disStore, transport: otDis)
@@ -959,7 +959,7 @@ func runOfflineExhaustCancelDisabledTests(_ t: FallbackRecorder) {
     let noKey = ProviderStore(url: tmp.url("nokey.json"), secrets: MockSecretStore(), home: URL(fileURLWithPath: tmp.root))
     noKey.upsert(fbZaiProfile())
     noKey.setMain(providerID: "zai", model: "glm-5.3-flash")
-    noKey.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0.001)
+    noKey.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0.001)
     let otNK = OfflineTransport()
     let rtNK = SoloDiveRuntime.offline(store: noKey, transport: otNK)
     let genNK = rtNK.startGeneration()
@@ -1015,25 +1015,25 @@ func runRedactedLogTests(_ t: FallbackRecorder) {
     _ = fbMakePlanStore(tmp)
     let ot = OfflineTransport()
     ot.script("glm-5.3-flash", MockResponse(code: 200, body: "ok", retryAfter: nil))
-    _ = ot.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: fbPROMPT, key: fbKEY_ZAI)
+    _ = ot.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: fbPROMPT, key: fbKEY_ZAI)
 
     // Call struct has no prompt / key field. Dump must not leak either.
     let dump = ot.calls.map { "\($0)" }.joined(separator: ";")
     t.check("log-ot-no-prompt", !dump.contains(fbPROMPT), dump)
     t.check("log-ot-no-key", !dump.contains(fbKEY_ZAI), dump)
     t.check("log-ot-keypresent-true", ot.calls.first?.keyPresent == true)
-    t.check("log-ot-endpoint", ot.calls.first?.endpoint == "https://api.z.ai/v1")
+    t.check("log-ot-endpoint", ot.calls.first?.endpoint == "https://api.z.ai/api/coding/paas/v4")
     t.check("log-ot-model", ot.calls.first?.model == "glm-5.3-flash")
 
     // nil / empty key is keyPresent false.
-    _ = ot.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: nil)
-    _ = ot.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: "")
+    _ = ot.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: nil)
+    _ = ot.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: "")
     t.check("log-ot-nil-key-false", ot.calls.dropFirst().first?.keyPresent == false)
     t.check("log-ot-empty-key-false", ot.calls.last?.keyPresent == false)
 
     // MockTransport same contract.
     let mt = MockTransport()
-    _ = mt.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: fbPROMPT, key: fbKEY_ZAI)
+    _ = mt.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: fbPROMPT, key: fbKEY_ZAI)
     let mdump = mt.calls.map { "\($0)" }.joined(separator: ";")
     t.check("log-mt-no-prompt", !mdump.contains(fbPROMPT), mdump)
     t.check("log-mt-no-key", !mdump.contains(fbKEY_ZAI), mdump)
@@ -1098,7 +1098,7 @@ func runPersistenceTests(_ t: FallbackRecorder) {
     t.check("persist-not-corrupt", reloaded.corrupt == false)
 
     // Profiles round-trip.
-    t.check("persist-zai-profile", reloaded.profile("zai")?.endpoint == "https://api.z.ai/v1")
+    t.check("persist-zai-profile", reloaded.profile("zai")?.endpoint == "https://api.z.ai/api/coding/paas/v4")
     t.check("persist-agnes-profile", reloaded.profile("agnes")?.endpoint == "https://apihub.agnes-ai.com/v1")
     t.check("persist-zai-enabled", reloaded.profile("zai")?.enabled == true)
     t.check("persist-agnes-enabled", reloaded.profile("agnes")?.enabled == true)
@@ -1107,9 +1107,9 @@ func runPersistenceTests(_ t: FallbackRecorder) {
     // Chain + approvals round-trip.
     t.check("persist-main", reloaded.store.mainProviderID == "zai" && reloaded.store.mainModel == "glm-5.3-flash")
     t.check("persist-fallbacks-count", reloaded.store.fallbacks.count == 3, "\(reloaded.store.fallbacks)")
-    t.check("persist-approved-zai-flash", reloaded.isApproved(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash"))
+    t.check("persist-approved-zai-flash", reloaded.isApproved(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash"))
     t.check("persist-approved-agnes", reloaded.isApproved(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash"))
-    t.check("persist-not-approved-other", reloaded.isApproved(endpoint: "https://api.z.ai/v1", model: "nope") == false)
+    t.check("persist-not-approved-other", reloaded.isApproved(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "nope") == false)
 
     // Keys survived via the secret store, still separate, still out of JSON.
     t.check("persist-haskey-zai", reloaded.hasKey("zai"))
@@ -1176,14 +1176,14 @@ func runPersistenceTests(_ t: FallbackRecorder) {
 
 func runNoLiveHostTests(_ t: FallbackRecorder) {
     // Stub never accepts plan hosts.
-    t.check("nolive-caninit-zai", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://api.z.ai/v1/chat/completions")!)) == false)
+    t.check("nolive-caninit-zai", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://api.z.ai/api/coding/paas/v4/chat/completions")!)) == false)
     t.check("nolive-caninit-agnes", FallbackStubProtocol.canInit(with: URLRequest(url: URL(string: "https://apihub.agnes-ai.com/v1/chat/completions")!)) == false)
 
     // Dual adapter refuses plan-host origins without a wire.
     FallbackStubProtocol.reset()
     let tmp = FallbackTmp("nolive")
     let dual = FbDualHTTPSTransport(store: fbMakeStubStore(tmp), costCap: 10)
-    let rZ = dual.send(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI)
+    let rZ = dual.send(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", prompt: "p", key: fbKEY_ZAI)
     t.check("nolive-dual-zai-599", rZ.code == 599, "\(rZ.code)/\(rZ.body)")
     let rA = dual.send(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", prompt: "p", key: fbKEY_AGNES)
     t.check("nolive-dual-agnes-599", rA.code == 599, "\(rA.code)/\(rA.body)")

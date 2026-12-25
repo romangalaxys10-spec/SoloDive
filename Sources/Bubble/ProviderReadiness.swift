@@ -99,7 +99,7 @@ enum ProviderReadiness: Equatable {
             return .blocked(reason: "unparsed or insecure endpoint")
         }
         guard isApproved else { return .missingConsent }
-        let plan = EndpointPolicy.isPlanHost(ep.host)
+        let plan = EndpointPolicy.isPlanEndpoint(ep)
         // Negative or non-finite cap is never a budget.
         guard costCap.isFinite, costCap >= 0 else { return .missingBudgetCap }
         if !plan {

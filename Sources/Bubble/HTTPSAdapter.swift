@@ -174,7 +174,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
     /// Explicit consent. Returns true only if:
     /// - EndpointPolicy.parse(destination) succeeds (https, no userinfo/query/fragment)
     /// - exact approved model (store.isApproved or approvalChecker)
-    /// - plan host OR costCap > 0
+    /// - exact plan endpoint OR positive pricing and costCap
     /// Sets `enabled`. Does NOT send a request or otherwise spend.
     @discardableResult
     func activateConsent(destination: String, model: String, costPerCall: Double) -> Bool {
@@ -194,7 +194,7 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         guard costPerCall.isFinite, costPerCall >= 0 else { return deny("bad costPerCall") }
         guard maxOutputTokens >= 1, maxOutputTokens <= 32_768 else { return deny("maxOutputTokens out of range") }
 
-        let plan = EndpointPolicy.isPlanHost(ep.host)
+        let plan = EndpointPolicy.isPlanEndpoint(ep)
         if !plan {
             guard costPerCall > 0, costCap > 0, costCap.isFinite else { return deny("missing pricing for non-plan") }
         }
@@ -599,7 +599,8 @@ final class HTTPSRoundTripTransport: CancellableTransport {
         comps.scheme = "https"
         comps.host = ep.host
         comps.port = ep.port
-        let path = ep.path.hasSuffix("/chat/completions") ? ep.path : ep.path + "/chat/completions"
+        let base = ep.path.hasSuffix("/") ? String(ep.path.dropLast()) : ep.path
+        let path = base.hasSuffix("/chat/completions") ? base : base + "/chat/completions"
         comps.path = path
         comps.query = nil
         comps.fragment = nil

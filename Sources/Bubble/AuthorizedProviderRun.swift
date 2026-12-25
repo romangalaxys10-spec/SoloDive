@@ -68,7 +68,7 @@ struct ProviderRunDraft: Equatable {
                   !components.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }),
                   let requestURL = HTTPSRoundTripTransport.chatCompletionsURL(from: ep),
                   p.endpoint.utf8.count <= 512 else { return nil }
-            let plan = EndpointPolicy.isPlanHost(ep.host) && (ep.port ?? 443) == 443
+            let plan = EndpointPolicy.isPlanEndpoint(ep)
             guard plan || p.paidOptIn else { return nil }
             routes.append(ProviderRunDestination(
                 providerID: p.id, name: p.name, model: pair.model, endpoint: p.endpoint,

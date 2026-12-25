@@ -3,14 +3,61 @@
 import AppKit
 import Foundation
 
+/// Narrow explicit navigation request. Public-looking HTTPS DNS names only;
+/// no URL credentials/query/fragment/local address, and no generated search.
+/// The browser itself may resolve DNS, restore a session, follow redirects or
+/// load subresources; this is not a claim that a page or network target was verified.
+struct BrowserNavigationRequest: Equatable {
+    enum Browser: String, CaseIterable, Equatable {
+        case chrome = "Google Chrome", firefox = "Firefox", edge = "Microsoft Edge", brave = "Brave Browser"
+        var bundleID: String {
+            switch self {
+            case .chrome: return "com.google.Chrome"
+            case .firefox: return "org.mozilla.firefox"
+            case .edge: return "com.microsoft.edgemac"
+            case .brave: return "com.brave.Browser"
+            }
+        }
+        static func named(_ raw: String) -> Browser? {
+            let names: [String:Browser] = ["chrome":.chrome, "google chrome":.chrome, "firefox":.firefox,
+                                            "edge":.edge, "microsoft edge":.edge, "brave":.brave, "brave browser":.brave]
+            return names[raw.lowercased()]
+        }
+        func accepts(_ candidate: LocalOpenCandidate) -> Bool {
+            candidate.canReview && candidate.name == rawValue &&
+                candidate.path == "/Applications/" + rawValue + ".app" && candidate.bundleID == bundleID
+        }
+    }
+    let url: URL
+    let browser: Browser
+
+    static func parse(_ raw: String) -> Self? {
+        guard raw.utf8.count <= 2100,
+              !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              raw.lowercased().hasPrefix("open "),
+              let separator = raw.range(of: " in ", options:[.backwards,.caseInsensitive]),
+              separator.lowerBound >= raw.index(raw.startIndex,offsetBy:5) else { return nil }
+        let address = String(raw[raw.index(raw.startIndex,offsetBy:5)..<separator.lowerBound])
+        let chosen = String(raw[separator.upperBound...])
+        guard let browser = Browser.named(chosen), let url = verifiedHTTPS(address) else { return nil }
+        return Self(url:url,browser:browser)
+    }
+
+    static func verifiedHTTPS(_ raw: String) -> URL? { NativeBrowserAddress.verifiedHTTPS(raw) }
+
+}
+
 enum LocalOpenIntent: Equatable {
     case notOpen
     case invalid
     case literal(String)
+    case navigate(BrowserNavigationRequest)
 
     static func parse(_ raw: String) -> Self {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = text.lowercased()
+        if let navigation = BrowserNavigationRequest.parse(text) { return .navigate(navigation) }
+        if lower.hasPrefix("open in ") { return .invalid }
         guard lower == "open" || lower.hasPrefix("open ") || lower.hasPrefix("open\t") ||
               lower.hasPrefix("open\n") else { return .notOpen }
         guard lower.hasPrefix("open "),
@@ -96,6 +143,44 @@ struct LocalOpenCandidate: Equatable {
     }
 }
 
+/// The production modal is also constructed by synthetic visual fixtures.
+/// Exact URL and app path stay in a bounded, selectable, read-only accessory,
+/// never a generated web view or HTML. No network or app launch here.
+@MainActor enum BrowserNavigationReview {
+    static func makeAlert(candidate:LocalOpenCandidate, request:BrowserNavigationRequest) -> NSAlert {
+        let alert=NSAlert()
+        alert.icon = NSImage(systemSymbolName:"globe",accessibilityDescription:"Browser navigation")
+        alert.messageText = "Open this address in \(candidate.name)?"
+        alert.informativeText = "The browser will make a real network request and may use its existing session, follow redirects or restore tabs. SoloDive will not read or verify the page, click, type, or retry."
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:324,height:108))
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = false
+        scroll.borderType = .bezelBorder
+        let text = NSTextView(frame:NSRect(x:0,y:0,width:310,height:108))
+        text.isEditable = false
+        text.isSelectable = true
+        text.isRichText = false
+        text.isAutomaticLinkDetectionEnabled = false
+        text.font = .systemFont(ofSize:12)
+        text.textColor = .labelColor
+        text.backgroundColor = .textBackgroundColor
+        text.textContainerInset = NSSize(width:6,height:6)
+        text.isVerticallyResizable = true
+        text.isHorizontallyResizable = false
+        text.autoresizingMask = [.width]
+        text.textContainer?.widthTracksTextView = true
+        text.string = "Address:\n\(request.url.absoluteString)\n\nExact app:\n\(candidate.path)"
+        text.setAccessibilityLabel("Reviewed address and exact browser app")
+        scroll.documentView = text
+        alert.accessoryView = scroll
+        alert.addButton(withTitle:"Cancel")
+        let open=alert.addButton(withTitle:"Open URL")
+        alert.buttons.first?.keyEquivalent = "\r"
+        open.keyEquivalent = ""
+        return alert
+    }
+}
+
 enum LocalOpenSelection: Equatable {
     case ready(LocalOpenCandidate)
     case refused(NativeScopeError)
@@ -165,19 +250,21 @@ enum LocalOpenCatalog {
 enum LocalOpenOutcome: Equatable {
     case launched
     case alreadyRunning
+    case navigationAccepted
     case refused(NativeScopeError)
 }
 
 extension LocalOpenOutcome {
     var successful: Bool {
-        self == .launched || self == .alreadyRunning
+        self == .launched || self == .alreadyRunning || self == .navigationAccepted
     }
     var uncertain: Bool { self == .refused(.uncertainEffect) }
     var label: String {
         switch self {
         case .launched: return "Opened in background"
         case .alreadyRunning: return "App already running — focus unchanged"
-        case .refused(.invalidSelection): return "Use the literal request: open App Name"
+        case .navigationAccepted: return "URL handed to browser — page not verified"
+        case .refused(.invalidSelection): return "Use: open App Name, or open https://site.com in Firefox"
         case .refused(.unavailable): return "No exact installed app match — nothing opened"
         case .refused(.ambiguous): return "Several matching apps — open the intended app manually"
         case .refused(.unsafeSurface): return "Protected or unverified app — open manually"
@@ -209,6 +296,7 @@ extension LocalOpenOutcome {
     @discardableResult
     func submit(intent: LocalOpenIntent, gate: RunGate, tag: String,
                 stillCurrent: () -> Bool, review: (LocalOpenCandidate) -> Bool,
+                reviewNavigation: (LocalOpenCandidate,BrowserNavigationRequest) -> Bool = { _,_ in false },
                 completion: @escaping (LocalOpenOutcome) -> Void) -> Bool {
         func permitted() -> Bool {
             guard gate.activeRunTag == tag, !gate.stopRequestClaimed,
@@ -222,30 +310,41 @@ extension LocalOpenOutcome {
         gate.selectRoute(.local, tag: tag)
         guard gate.route == .local else { return false }
         lastDrain = nil
-        guard case .literal(let name) = intent else { completion(.refused(.invalidSelection)); return true }
+        let name: String
+        let navigation: BrowserNavigationRequest?
+        switch intent {
+        case .literal(let literal): name = literal; navigation = nil
+        case .navigate(let request): name = request.browser.rawValue; navigation = request
+        default: completion(.refused(.invalidSelection)); return true
+        }
         let selected = LocalOpenCatalog.select(name: name, candidates: catalog(name))
         guard case .ready(let candidate) = selected, let bid = candidate.bundleID else {
             if case .refused(let why) = selected { completion(.refused(why)) }
             else { completion(.refused(.invalidSelection)) }
             return true
         }
+        if let navigation, !navigation.browser.accepts(candidate) {
+            completion(.refused(.wrongTarget)); return true
+        }
         // No approval can be created by the parser, old history, or an LLM.
         guard permitted() else { completion(.refused(.changed)); return true }
-        guard review(candidate) else { completion(.refused(.noConsent)); return true }
+        let approved = navigation.map { reviewNavigation(candidate,$0) } ?? review(candidate)
+        guard approved else { completion(.refused(.noConsent)); return true }
         guard permitted(), LocalOpenCatalog.select(name: name, candidates: catalog(name)) == .ready(candidate) else {
             completion(.refused(.changed)); return true
         }
-        let approval = ReviewedNativeApp(approvalID: UUID(), path: candidate.path, bundleID: bid)
+        let approval = ReviewedNativeApp(approvalID: UUID(), path: candidate.path, bundleID: bid,
+                                         navigationURL: navigation?.url)
         // Track potential side effect before entering executor, even if it
         // synchronously reports an already-running app or a preflight refusal.
         gate.recordDispatchAttempt(tag: tag)
         gate.markExecuting(runTag: tag)
-        executor.launch(approval, onDrained: { [weak self] receipt in
+        executor.launch(approval, navigationURL: navigation?.url, onDrained: { [weak self] receipt in
             self?.lastDrain = (tag, receipt)
         }) { outcome in
             switch outcome {
-            case .launched: completion(.launched)
-            case .reused: completion(.alreadyRunning)
+            case .launched: completion(navigation == nil ? .launched : .navigationAccepted)
+            case .reused: completion(navigation == nil ? .alreadyRunning : .refused(.uncertainEffect))
             case .blocked(let reason): completion(.refused(reason))
             }
         }

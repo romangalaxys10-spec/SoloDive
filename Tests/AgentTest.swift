@@ -38,6 +38,33 @@ for held in [false,true] {
         }
     }
 }
+var setupGate = MissingAXSetupGate()
+check("missing desktop startup requests setup once",setupGate.shouldPresent(trigger:.startup,held:false,fixture:false,textOnly:false,trusted:false,visible:false))
+check("missing desktop startup not repeated",!setupGate.shouldPresent(trigger:.startup,held:false,fixture:false,textOnly:false,trusted:false,visible:false))
+check("visible setup coalesces desktop attempt",!setupGate.shouldPresent(trigger:.explicitDesktop,held:false,fixture:false,textOnly:false,trusted:false,visible:true))
+check("explicit attempted desktop after dismiss reopens",setupGate.shouldPresent(trigger:.explicitDesktop,held:false,fixture:false,textOnly:false,trusted:false,visible:false))
+for t in [MissingAXSetupTrigger.startup,.explicitDesktop] {
+    check("text-only never auto-opens setup",!setupGate.shouldPresent(trigger:t,held:false,fixture:false,textOnly:true,trusted:false,visible:false))
+    check("already trusted never auto-opens setup",!setupGate.shouldPresent(trigger:t,held:false,fixture:false,textOnly:false,trusted:true,visible:false))
+    check("held never auto-opens setup",!setupGate.shouldPresent(trigger:t,held:true,fixture:false,textOnly:false,trusted:false,visible:false))
+}
+let autoSetup=AppDelegate()
+_ = autoSetup.qaSetupFixture(trusted:false)
+autoSetup.qaRequestMissingAXSetup(.startup)
+check("actual synthetic startup constructs wizard once",autoSetup.qaSetupFixtureWizard != nil && autoSetup.qaSetupPresentations==1)
+autoSetup.qaRequestMissingAXSetup(.startup)
+autoSetup.qaRequestMissingAXSetup(.explicitDesktop)
+check("actual visible wizard coalesces requests",autoSetup.qaSetupPresentations==1)
+autoSetup.qaDismissSetup()
+autoSetup.qaRequestMissingAXSetup(.explicitDesktop)
+check("actual explicit retry reopens one existing wizard",autoSetup.qaSetupPresentations==2 && autoSetup.qaSetupFixtureWizard?.qaRequestedPanes.isEmpty==true && autoSetup.qaSetupFixtureWizard?.window?.isVisible==false)
+check("typed notch composer one row",TextOnlyComposerGeometry.height(notch:true,notchHeight:44,typedOnly:true,normal:58)==58)
+check("typed notch composer safe below hardware",TextOnlyComposerGeometry.topGap(notch:true,notchHeight:44,typedOnly:true)==48)
+check("normal voice notch geometry unchanged",TextOnlyComposerGeometry.height(notch:true,notchHeight:44,typedOnly:false,normal:58)==98 && TextOnlyComposerGeometry.topGap(notch:true,notchHeight:44,typedOnly:false)==0)
+check("text-only without Accessibility allowed",DesktopBoundary.permitsTask(textOnly:true,trusted:false))
+check("desktop task without Accessibility blocked",!DesktopBoundary.permitsTask(textOnly:false,trusted:false))
+check("desktop actions without Accessibility blocked",!DesktopBoundary.permitsDesktop(trusted:false))
+check("desktop with Accessibility permitted by boundary only",DesktopBoundary.permitsDesktop(trusted:true))
 check("setup opens only ordinary Accessibility settings URL", SetupClickRoute.accessibilityPane == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
 let setupFrame = NSRect(x:0,y:0,width:220,height:36)
 let setupButton = SetupFirstClickButton.make(frame:setupFrame,target:d,action:NSSelectorFromString("openSetupFromPill"))
@@ -82,6 +109,42 @@ if let wizard = wizardFixture.qaSetupFixtureWizard {
     check("explicit native settings button only records intended URL", wizard.qaRequestedPanes == [SetupClickRoute.accessibilityPane])
     fixtureClick.performClick(nil)
     check("repeated setup click reuses wizard", wizardFixture.qaSetupFixtureWizard === wizard)
+    check("wizard explicit text-only action exists",wizard.qaTextOnlyButton.title=="Use text-only chat" && wizard.qaTextOnlyButton.isEnabled)
+    check("text-only before click not selected",!wizardFixture.qaChosenTextOnly)
+    wizard.qaTextOnlyButton.performClick(nil)
+    check("native text-only click selects actual route",wizardFixture.qaChosenTextOnly && wizardFixture.qaSetupRoute == .normal)
+    check("no hotkeys registered or provider request on selection",!wizardFixture.qaHotKeysRegistered && wizard.qaRequestedPanes==[SetupClickRoute.accessibilityPane])
+    if let (view,field)=wizardFixture.qaBuildTextComposer() {
+        check("actual text-only composer editable without AX",field.isEditable && field.placeholderString?.contains("text-only")==true)
+        check("no-AX composer shows typed icon, not mic",wizardFixture.qaTypedOrb)
+        wizardFixture.qaChangeComposerTrust(true)
+        check("ordinary AX grant restores normal voice orb",wizardFixture.qaVoiceOrb)
+        wizardFixture.qaChangeComposerTrust(false)
+        check("revoked AX restores typed action",wizardFixture.qaTypedOrb)
+        field.stringValue="Synthetic text request"
+        check("actual text entry retains draft",field.stringValue=="Synthetic text request")
+        check("actual composer window unshown",view.window?.isVisible==false)
+        // NSPanel can round the borderless frame up by one backing pixel.
+        // The pure height is pinned at 58pt above; reject any multi-row band.
+        check("actual compact composer one row",view.bounds.height>=58 && view.bounds.height<=60,"height=\(view.bounds.height)")
+        view.layoutSubtreeIfNeeded()
+        for dark in [false,true] {
+            // Notch remains its native dark material; capture actual host with
+            // the appearance changed solely in this unshown synthetic fixture.
+            wizardFixture.qaChangeComposerAppearance(NSAppearance(named:dark ? .darkAqua : .aqua))
+            let rgb=field.textColor?.usingColorSpace(.deviceRGB)
+            check("typed composer readable ink \(dark)",dark ? (rgb?.redComponent ?? 0)>0.8 : (rgb?.redComponent ?? 1)<0.2)
+            if let rep=view.bitmapImageRepForCachingDisplay(in:view.bounds) {
+                view.cacheDisplay(in:view.bounds,to:rep)
+                if let qa=ProcessInfo.processInfo.environment["SOLODIVE_QA_DIR"],
+                   let png=rep.representation(using:.png,properties:[:]) {
+                    try? png.write(to:URL(fileURLWithPath:qa).appendingPathComponent("text-only-noax-\(dark ? "dark" : "light").png"))
+                    check("text-only native offscreen render \(dark)",png.count>100 && view.window?.isVisible==false)
+                }
+            }
+        }
+    } else {check("actual text-only composer editable without AX",false)}
+    TaskRouteStore.save(.agent)
 } else { check("native click constructed real setup wizard",false) }
 let readyFixture = AppDelegate()
 readyFixture.qaSetupFixture(trusted:true).performClick(nil)

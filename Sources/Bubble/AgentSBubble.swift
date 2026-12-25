@@ -1109,6 +1109,33 @@ enum SetupClickRoute: Equatable {
     static let accessibilityPane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
 }
 
+enum MissingAXSetupTrigger { case startup, explicitDesktop }
+struct MissingAXSetupGate {
+    private(set) var startupConsumed=false
+    mutating func shouldPresent(trigger:MissingAXSetupTrigger,held:Bool,fixture:Bool,textOnly:Bool,trusted:Bool,visible:Bool)->Bool {
+        guard !held,!fixture,!textOnly,!trusted else{return false}
+        if trigger == .startup {
+            guard !startupConsumed else{return false}
+            startupConsumed=true
+        }
+        return !visible
+    }
+}
+
+enum TextOnlyComposerGeometry {
+    static func height(notch:Bool,notchHeight:CGFloat,typedOnly:Bool,normal:CGFloat)->CGFloat {
+        typedOnly ? normal : (notch ? notchHeight+54 : normal)
+    }
+    static func topGap(notch:Bool,notchHeight:CGFloat,typedOnly:Bool)->CGFloat {
+        notch ? (typedOnly ? notchHeight+4 : 0) : 6
+    }
+}
+/// Text-only is a local text composer and separately consented provider route,
+/// not a grant of Mac control. Missing AX never authorizes desktop work.
+enum DesktopBoundary {
+    static func permitsTask(textOnly:Bool, trusted:Bool)->Bool { textOnly || trusted }
+    static func permitsDesktop(trusted:Bool)->Bool { trusted }
+}
 final class MagicWizardWindowController: NSWindowController {
     private var headerLabel: NSTextField!
     private var subtitleLabel: NSTextField!
@@ -1116,11 +1143,14 @@ final class MagicWizardWindowController: NSWindowController {
     private var primaryBtn: NSButton!
     private var pollTimer: Timer?
     private var onAllReady: (() -> Void)?
+    private var onUseTextOnly:(()->Void)?
+    private var textOnlyBtn:NSButton!
     #if AGENT_TEST
     private var qaAXTrusted: Bool?
     private var qaPaneRequests: [String] = []
     var qaPrimaryTitle: String { primaryBtn.title }
     var qaPrimaryButton: NSButton { primaryBtn }
+    var qaTextOnlyButton:NSButton { textOnlyBtn }
     var qaRequestedPanes: [String] { qaPaneRequests }
     #endif
 
@@ -1133,8 +1163,9 @@ final class MagicWizardWindowController: NSWindowController {
         let action: (() -> Void)?
     }
 
-    init(qaSyntheticAX: Bool? = nil, onAllReady: @escaping () -> Void) {
+    init(qaSyntheticAX: Bool? = nil, onUseTextOnly:(()->Void)? = nil, onAllReady: @escaping () -> Void) {
         self.onAllReady = onAllReady
+        self.onUseTextOnly = onUseTextOnly
         #if AGENT_TEST
         self.qaAXTrusted = qaSyntheticAX
         #endif
@@ -1186,7 +1217,7 @@ final class MagicWizardWindowController: NSWindowController {
         headerLabel.textColor = .labelColor
         bg.addSubview(headerLabel)
 
-        subtitleLabel = NSTextField(labelWithString: "Accessibility is required for Agent! integration. Other permissions are optional.")
+        subtitleLabel = NSTextField(labelWithString: "Accessibility is for Mac control. Text-only chat works without it.")
         subtitleLabel.frame = NSRect(x: 24, y: 302, width: 472, height: 18)
         subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
         subtitleLabel.textColor = .secondaryLabelColor
@@ -1209,11 +1240,13 @@ final class MagicWizardWindowController: NSWindowController {
         closeBtn.frame = NSRect(x: 222, y: 20, width: 76, height: 34)
         bg.addSubview(closeBtn)
 
-        let help = NSTextField(wrappingLabelWithString: "In System Settings, add SoloDive with + if missing.")
-        help.frame = NSRect(x: 24, y: 16, width: 185, height: 40)
-        help.font = .systemFont(ofSize: 11)
-        help.textColor = .secondaryLabelColor
-        bg.addSubview(help)
+        textOnlyBtn=NSButton(title:"Use text-only chat",target:self,action:#selector(useTextOnly))
+        textOnlyBtn.bezelStyle = .rounded
+        textOnlyBtn.frame=NSRect(x:24,y:20,width:190,height:34)
+        textOnlyBtn.setAccessibilityLabel("Use text-only chat without Accessibility")
+        textOnlyBtn.toolTip="Open the text composer. Each AI request still requires provider consent."
+        textOnlyBtn.isEnabled=onUseTextOnly != nil
+        bg.addSubview(textOnlyBtn)
     }
 
     private func gatherChecks() -> [CheckRow] {
@@ -1239,7 +1272,7 @@ final class MagicWizardWindowController: NSWindowController {
         return [
             CheckRow(
                 title: "SoloDive Accessibility",
-                detail: axOK ? "Granted to SoloDive" : "Open System Settings below, then enable SoloDive’s switch.",
+                detail: axOK ? "Granted to SoloDive" : "For Mac control: add SoloDive with + and enable its switch.",
                 ok: axOK,
                 actionTitle: "",
                 paneURL: SetupClickRoute.accessibilityPane,
@@ -1338,7 +1371,7 @@ final class MagicWizardWindowController: NSWindowController {
             primaryBtn.title = "Done — Start Using"
             onAllReady?()
         } else {
-            headerLabel.stringValue = "Enable Accessibility to continue"
+            headerLabel.stringValue = "Choose how to use SoloDive"
             headerLabel.textColor = .labelColor
             primaryBtn.title = "Enable Accessibility"
         }
@@ -1350,6 +1383,12 @@ final class MagicWizardWindowController: NSWindowController {
         let item = checks[sender.tag]
         item.action?()
         if let p = item.paneURL { openSetupPane(p) }
+    }
+
+    @objc private func useTextOnly() {
+        guard let action=onUseTextOnly else{return}
+        closeWizard()
+        action()
     }
 
     @objc private func fixNext() {
@@ -1588,8 +1627,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private var accessibilityMonitorTimer: Timer?
     private var didShowAXGuideThisSession = false
     private var setupClickButton: SetupFirstClickButton?
+    private var missingAXSetupGate=MissingAXSetupGate()
     #if AGENT_TEST
     private var qaSetupSyntheticAX: Bool?
+    private var qaSetupVisible=false
+    private(set) var qaSetupPresentations=0
     func qaSetupFixture(trusted: Bool) -> SetupFirstClickButton {
         qaSetupSyntheticAX = trusted
         let button = SetupFirstClickButton.make(frame: NSRect(x:0,y:0,width:220,height:36),
@@ -1598,6 +1640,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         return button
     }
     var qaSetupFixtureWizard: MagicWizardWindowController? { wizardWC }
+    var qaChosenTextOnly:Bool { taskRouteMode == .textOnly }
+    var qaSetupRoute:SetupClickRoute { setupClickRoute() }
+    func qaRequestMissingAXSetup(_ trigger:MissingAXSetupTrigger) { presentMissingAXSetup(trigger) }
+    func qaDismissSetup() { qaSetupVisible=false }
+    var qaTypedOrb:Bool { orbButton?.image != nil && waveView?.isHidden == true }
+    var qaVoiceOrb:Bool { orbButton?.image == nil && waveView?.isHidden == false }
+    func qaChangeComposerTrust(_ trusted:Bool) { qaSetupSyntheticAX=trusted;updateReadinessGateUI() }
+    func qaChangeComposerAppearance(_ appearance:NSAppearance?) {
+        visual?.appearance=appearance
+        updateReadinessGateUI()
+    }
+    // Same production panel/control tree, never shown and no startup. Mode has
+    // already been selected via the actual wizard button in this fixture.
+    func qaBuildTextComposer() -> (NSView,NSTextField)? {
+        guard qaSetupSyntheticAX == false,taskRouteMode == .textOnly else{return nil}
+        if panel==nil { buildPanel() }
+        updateReadinessGateUI()
+        guard let content=panel.contentView,!panel.isVisible else{return nil}
+        return (content,input)
+    }
     #endif
     private var thinkingTimer: Timer?
     private var isThinkingActive = false
@@ -1685,18 +1747,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         NSApp.setActivationPolicy(.accessory)
         presVM.fixture = isFixtureBuild
         synthesizer.delegate = self
-        // At most one ordinary macOS AX prompt on first unheld startup.
-        // Never in polling. Never accepted programmatically. User decides.
-        if taskRouteMode != .textOnly, !AXIsProcessTrusted() {
-            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-            _ = AXIsProcessTrustedWithOptions(opts)
-            agentEventLog("AX ordinary-prompt once")
-        }
+        // The app's own setup wizard may open in desktop mode; it never
+        // automatically opens System Settings or grants permission.
         buildPanel()
         buildCornerTodoPanel()
         buildSkydiveCalloutPanel()
         buildStatusItem()
-        registerHotKeys()
+        if DesktopBoundary.permitsDesktop(trusted: AXIsProcessTrusted()) { registerHotKeys() }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(screensChanged),
@@ -1750,6 +1807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         startAccessibilitySelfDetect()
         collapseIsland()
         panel.orderFrontRegardless()
+        presentMissingAXSetup(.startup)
         agentEventLog("LAUNCH pid=\(ProcessInfo.processInfo.processIdentifier)")
         // Restart diagnosis: last-gasp + heartbeat so a silent death is visible.
         func lastGasp() {
@@ -2138,11 +2196,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
     }
 
+    private var noAXTypedComposer:Bool {
+        guard taskRouteMode == .textOnly else{return false}
+        #if AGENT_TEST
+        if let trusted=qaSetupSyntheticAX {return !trusted}
+        #endif
+        return !AXIsProcessTrusted()
+    }
+
     private func buildPanel() {
         let m = notchMetrics(for: NSScreen.main)
         let w: CGFloat = m.hasNotch ? 500 : expandedSize.width
-        let h: CGFloat = m.hasNotch ? (m.notchH + 54) : expandedSize.height
-        let topGap: CGFloat = m.hasNotch ? 0 : 6
+        let typed=noAXTypedComposer
+        let h=TextOnlyComposerGeometry.height(notch:m.hasNotch,notchHeight:m.notchH,typedOnly:typed,normal:expandedSize.height)
+        let topGap=TextOnlyComposerGeometry.topGap(notch:m.hasNotch,notchHeight:m.notchH,typedOnly:typed)
         let origin = NSPoint(x: m.screenFrame.midX - w / 2, y: m.screenFrame.maxY - h - topGap)
         panel = FloatingPanel(
             contentRect: NSRect(origin: origin, size: NSSize(width: w, height: h)),
@@ -2166,7 +2233,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         visual.appearance = NSAppearance(named: .darkAqua)
         visual.wantsLayer = true
         visual.layer?.masksToBounds = true
-        applyNotchAppearance(cornerRadius: m.hasNotch ? 22 : h / 2, hasNotch: m.hasNotch)
+        applyNotchAppearance(cornerRadius: m.hasNotch && !typed ? 22 : h / 2, hasNotch: m.hasNotch && !typed)
 
         orbButton = NSButton(frame: NSRect(x: 12, y: 10, width: 36, height: 36))
         orbButton.title = ""
@@ -2449,8 +2516,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
         let m = notchMetrics(for: panel.screen ?? NSScreen.main)
         let targetW: CGFloat = m.hasNotch ? 500 : expandedSize.width
-        let targetH: CGFloat = m.hasNotch ? (m.notchH + 54) : expandedSize.height
-        let topGap: CGFloat = m.hasNotch ? 0 : 6
+        let typed=noAXTypedComposer
+        let targetH=TextOnlyComposerGeometry.height(notch:m.hasNotch,notchHeight:m.notchH,typedOnly:typed,normal:expandedSize.height)
+        let topGap=TextOnlyComposerGeometry.topGap(notch:m.hasNotch,notchHeight:m.notchH,typedOnly:typed)
         let targetFrame = NSRect(
             x: m.screenFrame.midX - targetW / 2,
             y: m.screenFrame.maxY - targetH - topGap,
@@ -2492,7 +2560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             leftWingLabel.animator().alphaValue = 0.0
             islandLabel.animator().alphaValue = 0.0
         }
-        applyNotchAppearance(cornerRadius: m.hasNotch ? 22 : targetH / 2, hasNotch: m.hasNotch)
+        applyNotchAppearance(cornerRadius: m.hasNotch && !typed ? 22 : targetH / 2, hasNotch: m.hasNotch && !typed)
         panel.invalidateShadow()
     }
 
@@ -3435,6 +3503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         guard currentCard === card, isShowingGenUI,
               cardToken == bound.cardToken, card.cardToken == bound.cardToken else { return }
         guard !isFixtureBuild, !agentHeld, !explicitTakeover.pausedByUser, !safetyStopLatched(),
+              DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()),
               taskRouteMode != .textOnly, !manualSubmit.flagged, !isThinkingActive,
               discordOriginRunID == activeRunID,
               conversationBoundary.matches(activeTaskProjectPin),
@@ -3599,7 +3668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     private func startListeningIfAllowed() {
-        guard !isListening, runGate.canSubmit(), !agentHeld, !explicitTakeover.pausedByUser else { return }
+        guard DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()), !isListening, runGate.canSubmit(), !agentHeld, !explicitTakeover.pausedByUser else { return }
         if AVCaptureDevice.authorizationStatus(for: .audio) == .authorized &&
            SFSpeechRecognizer.authorizationStatus() == .authorized {
             startListening()
@@ -3608,6 +3677,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     @objc func toggleVoice() {
         if agentHeld || isFixtureBuild || explicitTakeover.pausedByUser { return }
+        if taskRouteMode == .textOnly && !DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()) {
+            showBubble();return // click opens typed entry, never microphone in the no-AX composer
+        }
         if setupClickRoute() == .showAccessibility { openSetupFromPill(); return }
         if isListening {
             rearmAfterTTS = false
@@ -3754,8 +3826,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         return alert.runModal() == .alertSecondButtonReturn
     }
 
+    @MainActor private func reviewBrowserNavigation(_ candidate: LocalOpenCandidate, _ request: BrowserNavigationRequest) -> Bool {
+        guard !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild, !isSystemCriticalFrontmost(),
+              request.browser.accepts(candidate) else { return false }
+        let alert = BrowserNavigationReview.makeAlert(candidate:candidate, request:request)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     @MainActor private func submitNativeOpen(_ intent: LocalOpenIntent, request: String) {
-        guard taskRouteMode != .textOnly, !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild,
+        guard DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()),
+              taskRouteMode != .textOnly, !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild,
               !isSystemCriticalFrontmost(), !safetyStopLatched() else { return }
         guard runGate.canSubmit() else {
             islandLabel.stringValue = "Prior run unresolved — no app opened"
@@ -3793,6 +3873,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
                     !self.safetyStopLatched()
             }, review: { [weak self] candidate in
                 self?.reviewNativeOpen(candidate) ?? false
+            }, reviewNavigation: { [weak self] candidate, request in
+                self?.reviewBrowserNavigation(candidate, request) ?? false
             }, completion: { [weak self] outcome in
                 guard let self, self.runGate.activeRunTag == tag,
                       self.uiGeneration == gen else { return }
@@ -3847,6 +3929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         textOnlyItem = NSMenuItem(title: "Text-only (ask before AI providers)", action: #selector(toggleTextOnly), keyEquivalent: "")
         textOnlyItem.state = taskRouteMode == .textOnly ? .on : .off
         menu.addItem(textOnlyItem)
+        menu.addItem(NSMenuItem(title: "Open text-only chat (no Accessibility)", action:#selector(openTextOnlyChat), keyEquivalent:""))
         menu.addItem(NSMenuItem(title: "Selected Context… (text-only)", action: #selector(openLocalContextPicker), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Task History…", action: #selector(openTaskHistory), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Task Timeline…", action: #selector(openTaskTimeline), keyEquivalent: ""))
@@ -3912,7 +3995,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     // activity is not a safe target for teaching. The shared executor lane
     // can additionally pin its global can-begin predicate here.
     private func teachUnavailable() -> Bool {
-        if agentHeld || explicitTakeover.pausedByUser || isFixtureBuild || !runGate.canSubmit() || isSystemCriticalFrontmost() ||
+        if !DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()) ||
+            taskRouteMode == .textOnly || agentHeld || explicitTakeover.pausedByUser || isFixtureBuild || !runGate.canSubmit() || isSystemCriticalFrontmost() ||
             localContextSlot.hasPendingSelection() || localContextWindow != nil ||
             pendingCardFollowRequest != nil || followContextDelivery != nil || pendingFollowEnvelope != nil ||
             !(input?.stringValue.isEmpty ?? true) || !(currentCard?.followUp.stringValue.isEmpty ?? true) { return true }
@@ -3975,7 +4059,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
     }
 
+    @objc func openTextOnlyChat() {
+        guard !agentHeld,!isFixtureBuild,!explicitTakeover.pausedByUser,runGate.canSubmit() else{return}
+        if taskRouteMode != .textOnly { toggleTextOnly() }
+        guard taskRouteMode == .textOnly else{return}
+        #if AGENT_TEST
+        if qaSetupSyntheticAX != nil { return } // same mode entry; no visible UI
+        #endif
+        guard input != nil,panel != nil else{return}
+        showBubble()
+    }
+
     @objc func toggleTextOnly() {
+        guard !agentHeld,!isFixtureBuild,!explicitTakeover.pausedByUser,runGate.canSubmit() else{return}
         invalidateTeachPresentation("Mode changed — teach cleared.")
         taskRouteMode = taskRouteMode == .textOnly ? .agent : .textOnly
         // Mode change is a new conversation scope, never implicit cross-route consent.
@@ -3983,7 +4079,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         invalidateConversationScopeState()
         TaskRouteStore.save(taskRouteMode)
         RouteWire.optInSave(taskRouteMode == .textOnly)
-        textOnlyItem.state = taskRouteMode == .textOnly ? .on : .off
+        textOnlyItem?.state = taskRouteMode == .textOnly ? .on : .off
         if input != nil {
             updateReadinessGateUI()
             if isIslandExpanded, !isShowingGenUI, !isTodoRolledDown {
@@ -3991,6 +4087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             }
         }
         agentEventLog("TASKROUTE mode=\(taskRouteMode.rawValue)")
+        if taskRouteMode == .agent { presentMissingAXSetup(.explicitDesktop) }
     }
 
     @objc func openSettings() {
@@ -4218,7 +4315,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         providerWC?.window?.makeKeyAndOrderFront(nil)
     }
 
+    private var hotKeyHandlerInstalled=false
     private func registerHotKeys() {
+        guard DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()),
+              !agentHeld,!isFixtureBuild,!hotKeyHandlerInstalled else{return}
+        hotKeyHandlerInstalled=true
         var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let selfPtr = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
         InstallEventHandler(GetApplicationEventTarget(), { _, event, userData in
@@ -4227,6 +4328,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &hkID)
             let delegate = Unmanaged<AppDelegate>.fromOpaque(ptr).takeUnretainedValue()
             DispatchQueue.main.async {
+                guard DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()) else{return}
                 if hkID.id == 1 { delegate.toggleBubble() }
                 else if hkID.id == 2 { delegate.toggleVoice() }
             }
@@ -4262,7 +4364,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @MainActor @objc func openAgent() {
-        guard !agentHeld, !isFixtureBuild else { return }
+        guard !agentHeld,!isFixtureBuild else{return}
+        guard DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()) else {
+            presentMissingAXSetup(.explicitDesktop)
+            return
+        }
         let plan = CompanionLaunchPolicy.decide(
             expectedID: CompanionLaunchPolicy.agentID, paths: CompanionLaunchPolicy.agentPaths,
             running: CompanionLaunchPolicy.observedRunning(), held: agentHeld,
@@ -4682,7 +4788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private func setupClickRoute() -> SetupClickRoute {
         #if AGENT_TEST
         if let trusted = qaSetupSyntheticAX {
-            return SetupClickRoute.decide(held:false,fixture:false,textOnly:false,trusted:trusted)
+            return SetupClickRoute.decide(held:false,fixture:false,textOnly:taskRouteMode == .textOnly,trusted:trusted)
         }
         #endif
         return SetupClickRoute.decide(held: agentHeld, fixture: isFixtureBuild,
@@ -4733,9 +4839,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
         input.isEditable = ready
         setupClickButton?.isHidden = ready
-        orbButton?.toolTip = ready ? "Click or press ⌥M to talk" : "Fix Setup — grant Accessibility"
+        let trustedForComposer:Bool
+        #if AGENT_TEST
+        trustedForComposer=qaSetupSyntheticAX ?? AXIsProcessTrusted()
+        #else
+        trustedForComposer=AXIsProcessTrusted()
+        #endif
+        let typedOnly = taskRouteMode == .textOnly && !trustedForComposer
+        // The no-AX composer routes the orb click to typed entry, so depict
+        // typing rather than an unavailable microphone. Restore the existing
+        // waveform/microphone view as soon as ordinary AX trust is granted.
+        orbButton?.image = typedOnly
+            ? (NSImage(systemSymbolName:"text.cursor",accessibilityDescription:"Type a request")
+                ?? NSImage(systemSymbolName:"keyboard",accessibilityDescription:"Type a request"))
+            : nil
+        orbButton?.contentTintColor = .white
+        waveView?.isHidden = typedOnly
+        let lightComposer = typedOnly && visual?.effectiveAppearance.bestMatch(from:[.aqua,.darkAqua]) == .aqua
+        input.textColor = lightComposer ? NSColor.black.withAlphaComponent(0.92) : .white
+        gearButton?.contentTintColor = lightComposer ? NSColor.black.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.78)
+        gearButton?.layer?.backgroundColor = lightComposer ? NSColor.black.withAlphaComponent(0.18).cgColor : NSColor.white.withAlphaComponent(0.08).cgColor
+        orbButton?.setAccessibilityLabel(typedOnly ? "Type a text-only request" : "Speak a request")
+        orbButton?.toolTip = ready
+            ? (typedOnly ? "Click to type a text-only request" : "Click or press ⌥M to talk")
+            : "Fix Setup — choose text-only or grant Accessibility"
         if ready {
-            input.placeholderString = "Ask SoloDive…"
+            input.placeholderString = taskRouteMode == .textOnly ? "Ask in text-only mode…" : "Ask SoloDive…"
             if islandLabel.stringValue == "Fix Setup" {
                 islandLabel.stringValue = "Ready ✓"
                 visual.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
@@ -4756,7 +4885,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             guard let self else { t.invalidate(); return }
             guard !self.agentHeld, !isFixtureBuild else { t.invalidate(); self.accessibilityMonitorTimer = nil; return }
             self.updateReadinessGateUI()
-            if self.detectReadinessIssues().isEmpty {
+            if DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()) {
+                self.registerHotKeys()
                 t.invalidate()
                 self.accessibilityMonitorTimer = nil
                 self.didShowAXGuideThisSession = false
@@ -4815,17 +4945,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
     }
 
+    private func presentMissingAXSetup(_ trigger:MissingAXSetupTrigger) {
+        let trusted:Bool
+        let shown:Bool
+        #if AGENT_TEST
+        trusted = qaSetupSyntheticAX ?? AXIsProcessTrusted()
+        shown = qaSetupSyntheticAX != nil ? qaSetupVisible : wizardWC?.window?.isVisible == true
+        #else
+        trusted = AXIsProcessTrusted()
+        shown = wizardWC?.window?.isVisible == true
+        #endif
+        guard missingAXSetupGate.shouldPresent(trigger:trigger,held:agentHeld,fixture:isFixtureBuild,
+                textOnly:taskRouteMode == .textOnly,trusted:trusted,visible:shown) else{return}
+        openMagicWizard()
+    }
+
     @objc private func openMagicWizard() {
         #if AGENT_TEST
         if let trust = qaSetupSyntheticAX {
             // Real controller and view construction; no activation or poll.
-            if wizardWC == nil { wizardWC = MagicWizardWindowController(qaSyntheticAX:trust) {} }
+            if wizardWC == nil {
+                wizardWC = MagicWizardWindowController(qaSyntheticAX:trust,onUseTextOnly:{[weak self] in self?.openTextOnlyChat()}) {}
+            }
+            qaSetupVisible=true
+            qaSetupPresentations += 1
             return
         }
         #endif
         guard !agentHeld, !isFixtureBuild else { return }
         if wizardWC == nil {
-            wizardWC = MagicWizardWindowController { [weak self] in
+            wizardWC = MagicWizardWindowController(onUseTextOnly:{[weak self] in self?.openTextOnlyChat()}) { [weak self] in
                 self?.updateReadinessGateUI()
             }
         }
@@ -4841,7 +4990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         updateReadinessGateUI()
         guard force || !didShowAXGuideThisSession else { return }
         didShowAXGuideThisSession = true
-        openMagicWizard()
+        presentMissingAXSetup(.explicitDesktop)
     }
 
     static func explicitStopTargetsOwnedRun(_ gate: RunGate) -> Bool {
@@ -4944,6 +5093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc private func toggleVisualMode() {
+        guard DesktopBoundary.permitsDesktop(trusted:AXIsProcessTrusted()),taskRouteMode != .textOnly else{return}
         cfg.visualMode = !(cfg.visualMode ?? false)
         saveConfig(cfg)
         updateVisualButtonUI()
@@ -5716,6 +5866,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         invalidateTeachPresentation("New task — teach cleared.")
         if agentHeld || isFixtureBuild { localContextSlot.clearScope(); return }
         if taskRouteMode != .textOnly { localContextSlot.clearScope() }
+        guard DesktopBoundary.permitsTask(textOnly:taskRouteMode == .textOnly,trusted:AXIsProcessTrusted()) else {
+            islandLabel?.stringValue="Enable Accessibility for Mac control, or choose text-only chat"
+            presentMissingAXSetup(.explicitDesktop)
+            return
+        }
         // Safety: never synthesize a task while a system-critical surface is frontmost,
         // or while a safety-stop is latched.
         if isSystemCriticalFrontmost() {
@@ -5739,7 +5894,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             MainActor.assumeIsolated { submitNativeOpen(local, request: text) }
             return
         case .replayRefused:
-            islandLabel.stringValue = "Enter a new literal open App Name request for review"
+            islandLabel.stringValue = "Enter a new explicit app or browser URL request for review"
             return
         case .legacyLocalUnavailable:
             islandLabel.stringValue = "This local action has no reviewed adapter — nothing done"
@@ -5747,7 +5902,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         case .webUnavailable:
             // The old arbitrary executable helper and silent Agent fallback
             // remain blocked until a reviewed web adapter is wired.
-            islandLabel.stringValue = "Web automation unavailable — no task sent"
+            islandLabel.stringValue = "Open exact HTTPS URL in Firefox; page automation unavailable"
             return
         }
         // Explicit prior-draft shortcut is a local verified presentation,

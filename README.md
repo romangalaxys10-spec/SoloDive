@@ -35,7 +35,8 @@ certify live compatibility, permissions or provider behavior.
 |---|---|---|
 | Native Bubble | One correlated completion surface, inline follow-up, Fresh, Copy, Accept, semantic light/dark and Reduce Motion | Device notch, glass, keyboard and accessibility behavior require live QA |
 | Reviewed app opening | Literal request to open an installed app with an exact app review and one local dispatch | Not a general desktop executor; ambiguous targets or outcomes block |
-| AI Providers | Add providers and models, choose a primary, reorder same- and cross-provider fallbacks, separate credentials in Keychain | Configuration and enabled state do not authorize a live request |
+| Reviewed browser address | Explicit HTTPS URL and exact supported browser, separately reviewed; one native URL handoff | Does not verify the page or perform web automation; see [scope and limits](docs/browser-navigation.md) |
+| AI Providers | Add providers and models, choose a primary, reorder same- and cross-provider fallbacks, separate credentials in Keychain | Configuration and enabled state do not authorize a live request; only the exact documented Z.AI coding-plan endpoint receives plan classification |
 | Text-only and advisory comparison | Explicit per-task review of the full outgoing prompt, HTTPS recipients, estimated limits and optional independent advisory roles | No desktop tools or automatic execution; live services are not certified |
 | Follow-up and drafts | Bounded verified prior conversation, explicit scope; Discord composer prefill only after fresh thread/field checks | No Send; if target or draft is uncertain, use manual Copy |
 | Selected Context | Select typed/pasted text or a local text file; preview, redact and attach once to a separately reviewed text task | No automatic clipboard/screen/folder collection; window and region capture not available |
@@ -51,7 +52,7 @@ certify live compatibility, permissions or provider behavior.
 | ⚙️ Role | Autonomous Mac agent and execution harness | Independent native companion with limited native routes |
 | 🪟 Experience | Main agent app and its own workflow | Compact notch bubble and optional cursor feedback |
 | 💬 Conversation | Agent! provides its own agent responses | Correlated reply presentation and scoped follow-ups |
-| 🧭 Task execution | Upstream tools and providers | Reviewed local app opening and separate text-only requests; general Agent! submission is gated |
+| 🧭 Task execution | Upstream tools and providers | Reviewed local app opening, limited browser URL handoff and separate text-only requests; general Agent! submission is gated |
 | 🎛️ Workflow | Full upstream application | Bubble-first interface; automatic background backend execution is not certified |
 | 🧠 Context | Upstream's own context system | Explicit selected context, local history, reviewed memory and reusable templates |
 | 🧩 Integrations | Upstream's tools and integrations | Independent provider configuration and narrowly reviewed MCP manager |
@@ -62,7 +63,7 @@ certify live compatibility, permissions or provider behavior.
 
 ## Release status
 
-**Next development preview — release verification pending.** This is not a production
+**0.3.0-preview.3 candidate — release verification pending.** This is not a production
 release announcement. An earlier installed companion successfully submitted a
 user-authorized Firefox launch through Agent! and displayed one correlated result.
 That observation is historical, not proof for the newer candidate or for any specific
@@ -76,7 +77,7 @@ cancellation. The newer companion therefore refuses unproven Agent! dispatch rat
 than guessing a target, synthesizing global keystrokes or automatically retrying an
 uncertain action. [Upstream boundary](docs/UPSTREAM-CAPABILITY-AUDIT.md). A manual
 draft may be copied for user-directed use in Agent!; that is not a verified companion
-execution. Local reviewed app opening and explicit text-only requests are distinct routes.
+execution. Local reviewed app opening, [browser URL handoff](docs/browser-navigation.md) and explicit text-only requests are distinct routes. Browser handoff is not a page-load or browsing-result check.
 
 Native rendering and isolated logic/transport tests have run on Apple silicon. The
 exact commit, complete test run, signed archive checksums and release verification
@@ -101,8 +102,8 @@ and a separately installed Agent! runtime required by the current installer.
    The build creates two complete companion app bundles, ZIPs and checksums
    in a new `dist/build-*` folder. Neither command installs or launches a production app.
 3. Read [Installation and permissions](docs/INSTALL.md) for installation, startup and rollback. The bundle filenames are compatibility contracts.
-4. Open SoloDive yourself. If the app is held, resolve the safety concern rather than bypassing it. Grant only the macOS permissions you choose through normal system prompts.
-5. For a harmless local action, request a literal installed-app open and review the exact target. For text-only use, select **Text-only (ask before AI providers)** in the menu, configure **Providers & Advisory Comparison**, and separately review any request before external connection. Keep credentials out of source, logs and fixtures.
+4. Open SoloDive yourself. If the app is held, resolve the safety concern rather than bypassing it. In desktop mode with Accessibility missing, the app presents its own setup once; grant permission only by opening ordinary macOS settings and making your own choice. Select **Use text-only chat** to type without granting Accessibility. Desktop actions remain blocked without that permission.
+5. For a harmless local action, request a literal installed-app open and review the exact target. For a reviewed browser address, use `open https://example.com/docs in Firefox` and review the exact URL and browser. For text-only use, select **Text-only (ask before AI providers)** in the menu, configure **Providers & Advisory Comparison**, and separately review any request before external connection. Keep credentials out of source, logs and fixtures.
 
 General upstream Agent! execution is not an available safe route when its task state
 cannot be proven. Do not attempt to clear unknown activity or disable safeguards to

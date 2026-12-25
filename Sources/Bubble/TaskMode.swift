@@ -522,7 +522,7 @@ func runTaskPathTests() -> Int32 {
         ProviderProfile(
             id: id, name: name, enabled: true,
             endpoint: endpoint, models: [model], defaultModel: model,
-            paidOptIn: false, externalOptIn: false,
+            paidOptIn: id == "agnes", externalOptIn: id == "agnes",
             keyService: "provider.\(id)", needsKey: false,
             lastError: nil, lastFallbackReason: nil, activeRoute: nil)
     }
@@ -532,7 +532,7 @@ func runTaskPathTests() -> Int32 {
         url: URL(fileURLWithPath: pairRoot + "/providers.v1.json"),
         secrets: MockSecretStore(),
         home: URL(fileURLWithPath: pairRoot))
-    store.upsert(mkProfile(id: "zai", name: "Z.ai fake", endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash"))
+    store.upsert(mkProfile(id: "zai", name: "Z.ai fake", endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash"))
     store.upsert(mkProfile(id: "agnes", name: "Agnes fake", endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash"))
     _ = store.setKey("fake-zai-key-DO-NOT-LOG", for: "zai")
     _ = store.setKey("fake-agnes-key-DO-NOT-LOG", for: "agnes")
@@ -541,8 +541,8 @@ func runTaskPathTests() -> Int32 {
         RoutePair(providerID: "zai", model: "glm-5.3-flash"),
         RoutePair(providerID: "agnes", model: "agnes-3.0-flash"),
     ])
-    store.approve(endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash", costPerCall: 0)
-    store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0)
+    store.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash", costPerCall: 0)
+    store.approve(endpoint: "https://apihub.agnes-ai.com/v1", model: "agnes-3.0-flash", costPerCall: 0.01)
     check("has-routable", TextOnlyTaskEngine.hasRoutableProfile(store))
 
     let eOff = TextOnlyTaskEngine()
@@ -582,7 +582,7 @@ func runTaskPathTests() -> Int32 {
         url: URL(fileURLWithPath: nokeyRoot + "/providers.v1.json"),
         secrets: MockSecretStore(),
         home: URL(fileURLWithPath: nokeyRoot))
-    nokeyStore.upsert(mkProfile(id: "zai", name: "z", endpoint: "https://api.z.ai/v1", model: "glm-5.3-flash"))
+    nokeyStore.upsert(mkProfile(id: "zai", name: "z", endpoint: "https://api.z.ai/api/coding/paas/v4", model: "glm-5.3-flash"))
     check("no-key-not-routable", !TextOnlyTaskEngine.hasRoutableProfile(nokeyStore))
     let eNokey = TextOnlyTaskEngine()
     eNokey.store = nokeyStore
@@ -592,6 +592,8 @@ func runTaskPathTests() -> Int32 {
 
     // --- swarm advisory: no tool write, planner text is the executor ---
     let eSwarm = TextOnlyTaskEngine()
+    eSwarm.budget=OfflineBudget(maxSteps:6,tokenCap:20_000,costCap:1,timeCapMs:5000)
+    eSwarm.swarmCaps.costCap=1
     eSwarm.store = store
     eSwarm.swarmMode = .swarm
     eSwarm.fakeDelaySeconds = 0

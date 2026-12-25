@@ -88,7 +88,7 @@ func runSetLaneTests() -> Int32 {
     do {
         let root = setMakeTempRoot()
         let s = setMakeStore(root)
-        s.upsert(setProfile(id: "zai", name: "Z.ai", endpoint: "https://api.z.ai/v4", models: ["glm-5.3-flash"]))
+        s.upsert(setProfile(id: "zai", name: "Z.ai", endpoint: "https://api.z.ai/api/coding/paas/v4", models: ["glm-5.3-flash"]))
         s.upsert(setProfile(id: "agnes", name: "Agnes", endpoint: "https://apihub.agnes-ai.com/v1", models: ["agnes-3.0-flash"]))
         s.setMain(providerID: "zai", model: "glm-5.3-flash")
         s.setFallbacks([
@@ -112,10 +112,10 @@ func runSetLaneTests() -> Int32 {
     do {
         let root = setMakeTempRoot()
         let s = setMakeStore(root)
-        s.upsert(setProfile(id: "zai", name: "Z.ai", endpoint: "https://api.z.ai/v4", models: ["m1"]))
+        s.upsert(setProfile(id: "zai", name: "Z.ai", endpoint: "https://api.z.ai/api/coding/paas/v4", models: ["m1"]))
         s.setMain(providerID: "zai", model: "m1")
         _ = s.setKey("mock-not-real", for: "zai")
-        s.approve(endpoint: "https://api.z.ai/v4", model: "m1", costPerCall: 0)
+        s.approve(endpoint: "https://api.z.ai/api/coding/paas/v4", model: "m1", costPerCall: 0)
         let r = ProvidersSummary.routeText(s, transport: .unwired, costCap: 0)
         check("route-unwired-not-ready", !r.contains("Ready") && r.contains("Offline") && r.contains("settings only"), r)
         let r2 = ProvidersSummary.routeText(s, transport: .liveStub, costCap: 0)
@@ -182,7 +182,7 @@ func runSetLaneTests() -> Int32 {
         s.setFallbacks([RoutePair(providerID: "agnes", model: "agnes-3.0-flash")])
         let snap = LegacyPresetSnapshot(
             preset: "zai",
-            baseUrl: "https://api.z.ai/v4",
+            baseUrl: "https://api.z.ai/api/coding/paas/v4",
             model: "glm-5.3-flash",
             fallbackModel: "fixture-alternate-model",
             hadApiKey: true
@@ -214,7 +214,7 @@ func runSetLaneTests() -> Int32 {
         try? "not json".write(to: s.url, atomically: true, encoding: .utf8)
         _ = s.load()
         check("corrupt-flag", s.corrupt)
-        let snap = LegacyPresetSnapshot(preset: "zai", baseUrl: "https://api.z.ai/v4", model: "m", fallbackModel: "", hadApiKey: false)
+        let snap = LegacyPresetSnapshot(preset: "zai", baseUrl: "https://api.z.ai/api/coding/paas/v4", model: "m", fallbackModel: "", hadApiKey: false)
         let notes = LegacyPresetImport.apply(snap, into: s)
         check("import-corrupt-refused", notes.first?.contains("corrupt") == true, notes.joined(separator: "|"))
         // Corrupt store is not silently overwritten into a "success".
@@ -252,7 +252,7 @@ func runSetLaneTests() -> Int32 {
 
         let snap = LegacyPresetSnapshot(
             preset: "zai",
-            baseUrl: "https://api.z.ai/v4",
+            baseUrl: "https://api.z.ai/api/coding/paas/v4",
             model: "glm-5.3-flash",
             fallbackModel: "fixture-alternate-model",
             hadApiKey: false
@@ -295,7 +295,7 @@ func runSetLaneTests() -> Int32 {
             lastError: nil, lastFallbackReason: nil, activeRoute: nil
         ))
         check("custom-https-parse", EndpointPolicy.parse("https://relay.internal.example/v1") != nil)
-        check("custom-not-plan", !EndpointPolicy.isPlanHost("relay.internal.example"))
+        check("custom-not-plan", !EndpointPolicy.isPlanEndpoint(EndpointPolicy.parse("https://relay.internal.example/v1")!))
         check("custom-set-key", s.setKey("test-key-not-real", for: id))
         check("custom-has-key", s.hasKey(id))
         check("custom-key-account", s.keyAccount(id) == "provider.\(id)")
