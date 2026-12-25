@@ -140,9 +140,18 @@ final class ProviderStore {
     private(set) var corrupt = false
 
     init(url: URL? = nil, secrets: SecretStore, home: URL? = nil) {
+        #if AGENT_TEST || AGENT_FIXTURE
+        // A real Settings fixture can instantiate the production controller
+        // without an injected store. Never resolve that default to the login
+        // home or let a test touch the user's Keychain.
+        let homeURL = home ?? url?.deletingLastPathComponent() ?? agentTestDir()
+        self.url = url ?? homeURL.appendingPathComponent(".cache/agent-providers.v1.json")
+        self.secrets = secrets is KeychainStore ? MockSecretStore() : secrets
+        #else
         let homeURL = home ?? FileManager.default.homeDirectoryForCurrentUser
         self.url = url ?? homeURL.appendingPathComponent(".cache/agent-providers.v1.json")
         self.secrets = secrets
+        #endif
         load()
     }
 

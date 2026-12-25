@@ -586,6 +586,10 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
 
     private var fallbackHeaderLabel: NSTextField!
     private var emptyFallbackLabel: NSTextField!
+    /// Host Settings can collapse unused vertical space without guessing
+    /// row counts; independent standalone panes retain their own scrolling.
+    var onPreferredHeightChanged: ((CGFloat) -> Void)?
+    var preferredContentHeight: CGFloat { documentHeight?.constant ?? 180 }
     private var scrollView: NSScrollView!
     private var documentView: ProvidersFlippedView!
     private var documentHeight: NSLayoutConstraint!
@@ -1330,7 +1334,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     private func textHeight(_ field: NSTextField, width: CGFloat, minHeight: CGFloat = 14) -> CGFloat {
         let text = field.stringValue as NSString
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byCharWrapping
+        paragraph.lineBreakMode = field === statusField ? .byWordWrapping : .byCharWrapping
         let rect = text.boundingRect(with: CGSize(width: max(24, width - 4), height: 10_000),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: field.font ?? NSFont.systemFont(ofSize: 11), .paragraphStyle: paragraph])
@@ -1339,7 +1343,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
 
     private func layoutWrapped(_ field: NSTextField, y: inout CGFloat, width: CGFloat, gap: CGFloat = 4) {
         field.preferredMaxLayoutWidth = width
-        field.lineBreakMode = .byCharWrapping
+        field.lineBreakMode = field === statusField ? .byWordWrapping : .byCharWrapping
         let h = textHeight(field, width: width)
         field.frame = NSRect(x: 0, y: y, width: width, height: h)
         y += h + gap
@@ -1398,8 +1402,12 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
             importButton.frame = NSRect(x: 0, y: y, width: min(w, 230), height: 24)
             y += 30
         }
+        let previousHeight = documentHeight.constant
         documentHeight.constant = y + 6
         documentView.needsLayout = true
+        if abs(previousHeight - documentHeight.constant) > 0.5 {
+            onPreferredHeightChanged?(documentHeight.constant)
+        }
     }
 
     private func layoutAddForm(_ y: inout CGFloat, _ w: CGFloat) {

@@ -349,12 +349,66 @@ func runSetLaneTests() -> Int32 {
             config: cfg,
             onSave: { savedCfg = $0 },
             openProviders: { opened += 1 },
-            providerStore: store
+            providerStore: store,
+            openMemory: {},
+            openMCP: {}
         )
         check("settings-pane-exists", wc.qaPaneExists)
         check("settings-no-builtin-wc", wc.qaBuiltinProviderWCIsNil)
         check("settings-window-taller", (wc.window?.frame.height ?? 0) > 500, "h=\(wc.window?.frame.height ?? 0)")
-        check("settings-title-unchanged", wc.window?.title == "SoloDive Settings — Built on Agent! Framework", wc.window?.title ?? "nil")
+        check("settings-title-compact", wc.window?.title == "SoloDive Settings", wc.window?.title ?? "nil")
+        check("settings-no-titlebar-buttons", wc.window?.titlebarAccessoryViewControllers.isEmpty == true)
+        func geometry(_ name: String) {
+            let v = wc.qaSettingsBody
+            let views = v.subviews.filter{ !$0.isHidden }
+            check("settings-\(name)-all-controls-contained", views.allSatisfy{v.bounds.contains($0.frame)})
+            let pairs = views.enumerated().flatMap { i,a in views.dropFirst(i+1).map{(a,$0)} }
+            check("settings-\(name)-no-overlap", pairs.allSatisfy{!$0.0.frame.intersects($0.1.frame)})
+            check("settings-\(name)-provider-first", (wc.providersPane?.frame.minY ?? 999) < 55)
+            check("settings-\(name)-managers-in-content", wc.qaSettingsManagerButtons.count == 2 &&
+                wc.qaSettingsManagerButtons.allSatisfy{$0.superview === v})
+            check("settings-\(name)-footer-outside-scroll", wc.qaSettingsFooterSave.superview === wc.window?.contentView &&
+                wc.qaSettingsFooterSave.frame.minY >= wc.qaSettingsScroll.frame.maxY)
+            check("settings-\(name)-not-visible", wc.window?.isVisible == false)
+        }
+        func render(_ name: String, dark: Bool) {
+            guard let window = wc.window, let content = window.contentView,
+                  let dir = ProcessInfo.processInfo.environment["SOLODIVE_QA_DIR"] else { return }
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            content.layoutSubtreeIfNeeded()
+            // Capture the actual unshown AppKit window frame view if present,
+            // including native title bar. No orderFront or screen capture.
+            let chrome = content.superview ?? content
+            guard let rep = chrome.bitmapImageRepForCachingDisplay(in: chrome.bounds) else {
+                check("settings-render-\(name)",false);return
+            }
+            window.appearance?.performAsCurrentDrawingAppearance {
+                chrome.cacheDisplay(in:chrome.bounds,to:rep)
+            }
+            let png=rep.representation(using:.png,properties:[:])
+            if let png {
+                try? png.write(to:URL(fileURLWithPath:dir).appendingPathComponent("settings-\(name).png"))
+            }
+            check("settings-render-\(name)",(png?.count ?? 0)>3000)
+        }
+        wc.qaSettingsLayout()
+        let collapsedHeight = wc.qaSettingsBody.frame.height
+        check("settings-template-hidden", wc.qaSettingsLegacyViews.allSatisfy(\.isHidden))
+        geometry("default")
+        render("default-light",dark:false); render("default-dark",dark:true)
+        wc.qaToggleLegacy()
+        check("settings-template-expanded", wc.qaSettingsLegacyViews.allSatisfy{!$0.isHidden})
+        check("settings-expanded-adds-only-visible-height", wc.qaSettingsBody.frame.height-collapsedHeight > 150 && wc.qaSettingsBody.frame.height-collapsedHeight < 300)
+        geometry("expanded")
+        render("expanded-light",dark:false)
+        wc.qaToggleLegacy()
+        check("settings-collapse-reclaims-space",wc.qaSettingsBody.frame.height==collapsedHeight)
+        wc.window?.setContentSize(NSSize(width:380,height:420))
+        wc.qaSettingsLayout()
+        geometry("narrow")
+        render("narrow-dark",dark:true)
+        wc.window?.setContentSize(NSSize(width:520,height:630))
+        wc.qaSettingsLayout()
 
         // Open callback is the injected one; builtin WC stays nil (no duplicate).
         if let pane = wc.providersPane, let a = pane.openButton.action {

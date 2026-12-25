@@ -285,6 +285,12 @@ check("default-control-isolated", d.skydiveControlURL.path.hasPrefix(contractRoo
 check("default-sentinel-isolated", d.safetySentinelURL.path.hasPrefix(contractRoot), d.safetySentinelURL.path)
 check("default-control-not-user-cache", d.skydiveControlURL.path != realControl.path)
 check("default-sentinel-not-user-cache", d.safetySentinelURL.path != realSentinel.path)
+// Default settings-store construction in a source fixture may not read/write
+// real provider metadata or touch the login Keychain.
+let fixtureProviderStore = ProviderStore(secrets: KeychainStore())
+check("default-provider-store-isolated", fixtureProviderStore.url.path.hasPrefix(contractRoot + "/"))
+check("default-provider-keychain-mocked", fixtureProviderStore.secrets is MockSecretStore)
+
 
 let work = URL(fileURLWithPath: contractRoot + "/cases", isDirectory: true)
 try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)

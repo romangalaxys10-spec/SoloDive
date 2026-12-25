@@ -25,6 +25,60 @@ func check(_ name: String, _ cond: Bool, _ extra: String = "") {
 
 let d = AppDelegate()
 
+// The compact Fix Setup affordance uses native first-click behavior even
+// while SoloDive's own nonactivating panel is not key. No windows shown.
+for held in [false,true] {
+    for fixture in [false,true] {
+        for textOnly in [false,true] {
+            for trusted in [false,true] {
+                let expected: SetupClickRoute = held || fixture ? .blocked : (!textOnly && !trusted ? .showAccessibility : .normal)
+                check("setup route held=\(held) fixture=\(fixture) text=\(textOnly) trusted=\(trusted)",
+                      SetupClickRoute.decide(held:held,fixture:fixture,textOnly:textOnly,trusted:trusted) == expected)
+            }
+        }
+    }
+}
+check("setup opens only ordinary Accessibility settings URL", SetupClickRoute.accessibilityPane == "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+let setupFrame = NSRect(x:0,y:0,width:220,height:36)
+let setupButton = SetupFirstClickButton.make(frame:setupFrame,target:d,action:NSSelectorFromString("openSetupFromPill"))
+check("setup actual button accepts first click", setupButton.acceptsFirstMouse(for:nil))
+check("setup button targets actual setup handler", setupButton.target === d && setupButton.action == NSSelectorFromString("openSetupFromPill") && d.responds(to:setupButton.action!))
+check("setup button covers entire pill and resizes", setupButton.frame == setupFrame && setupButton.autoresizingMask.contains([.width,.height]))
+check("setup button initially hidden with explicit accessible label", setupButton.isHidden && setupButton.accessibilityLabel() == "Fix Setup — Enable Accessibility")
+
+// Native target/action executes the real setup click path. Injected AX status,
+// offscreen actual window/view and recorded settings URL only.
+let wizardFixture = AppDelegate()
+let fixtureClick = wizardFixture.qaSetupFixture(trusted:false)
+check("wizard not created until user click", wizardFixture.qaSetupFixtureWizard == nil)
+fixtureClick.performClick(nil)
+if let wizard = wizardFixture.qaSetupFixtureWizard {
+    check("native click constructed real setup wizard", wizard.window?.title == "SoloDive Setup")
+    check("wizard remains offscreen in fixture", wizard.window?.isVisible == false)
+    check("wizard presents explicit accessibility action", wizard.qaPrimaryTitle == "Enable Accessibility")
+    check("no settings request merely showing wizard", wizard.qaRequestedPanes.isEmpty)
+    if let content = wizard.window?.contentView {
+        content.layoutSubtreeIfNeeded()
+        let frame = wizard.qaPrimaryButton.convert(wizard.qaPrimaryButton.bounds, to:content)
+        check("actual button fits setup content", content.bounds.contains(frame) && frame.width >= 160 && frame.height >= 28)
+        if let rep = content.bitmapImageRepForCachingDisplay(in:content.bounds) {
+            content.cacheDisplay(in:content.bounds,to:rep)
+            check("actual setup view rendered", rep.pixelsWide > 0 && rep.pixelsHigh > 0)
+            if let qa=ProcessInfo.processInfo.environment["SOLODIVE_QA_DIR"], let png=rep.representation(using:.png,properties:[:]) {
+                try? png.write(to:URL(fileURLWithPath:qa).appendingPathComponent("setup-wizard-synthetic.png"))
+            }
+        } else { check("actual setup view rendered",false) }
+    } else { check("setup content present",false) }
+    wizard.qaPrimaryButton.performClick(nil)
+    check("explicit native settings button only records intended URL", wizard.qaRequestedPanes == [SetupClickRoute.accessibilityPane])
+    fixtureClick.performClick(nil)
+    check("repeated setup click reuses wizard", wizardFixture.qaSetupFixtureWizard === wizard)
+} else { check("native click constructed real setup wizard",false) }
+let readyFixture = AppDelegate()
+readyFixture.qaSetupFixture(trusted:true).performClick(nil)
+check("trusted simulated click doesn't reopen wizard", readyFixture.qaSetupFixtureWizard == nil)
+
+
 
 // Actual production prefill guard: unrelated or unread drafts are not
 // considered empty, including whitespace and stale owned-tagged drafts.

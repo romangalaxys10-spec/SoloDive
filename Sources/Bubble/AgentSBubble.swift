@@ -580,6 +580,10 @@ final class FloatingPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private final class SettingsFlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
 final class SettingsWindowController: NSWindowController {
     private var presetPopup: NSPopUpButton!
     private var urlField: NSTextField!
@@ -603,12 +607,22 @@ final class SettingsWindowController: NSWindowController {
     private let paneStore: ProviderStore
     private var builtinProviderWC: ProviderSettingsWindowController?
 
-    /// Shift applied to the original form rows so the AI Providers section fits
-    /// above the existing Copy / Save row without moving those two buttons.
-    private static let providersBand: CGFloat = 272
-    /// Optional, ephemeral connection template fields for explicit import.
-    /// The legacy configuration file is never opened.
-    private var legacyRevealed = false  // beginner default: legacy rows hidden
+    // Compact in-content sections; optional template rows collapse rather than
+    // reserving an invisible band. All content scrolls above a fixed Save footer.
+    private var settingsScroll: NSScrollView!
+    private var settingsBody: SettingsFlippedView!
+    private var isLayingOutSettings = false
+    private var bodyHeading: NSTextField!
+    private var templateToggle: NSButton!
+    private var controlHeading: NSTextField!
+    private var controlLabel: NSTextField!
+    private var managerHeading: NSTextField?
+    private var memoryButton: NSButton?
+    private var mcpButton: NSButton?
+    private var copyButton: NSButton!
+    private var saveButton: NSButton!
+    private var footerLine: NSBox!
+    private var legacyRevealed = false
     private var legacyViews: [NSView] = []
 
     init(
@@ -628,34 +642,16 @@ final class SettingsWindowController: NSWindowController {
         // temp-url MockSecretStore store; production uses KeychainStore.
         self.paneStore = providerStore ?? ProviderStore(secrets: KeychainStore())
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 416 + Self.providersBand),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 520, height: 630),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
-            defer: false
+            defer: true
         )
-        win.title = "SoloDive Settings — Built on Agent! Framework"
+        win.title = "SoloDive Settings"
+        win.contentMinSize = NSSize(width: 380, height: 380)
         win.center()
         super.init(window: win)
         win.delegate = self
-        if openMemory != nil || openMCP != nil {
-            let accessory = NSTitlebarAccessoryViewController()
-            var buttons: [NSView] = []
-            if openMemory != nil {
-                let b = NSButton(title: "Memory Manager…", target: self, action: #selector(openMemoryClicked))
-                b.bezelStyle = .rounded; b.sizeToFit(); buttons.append(b)
-            }
-            if openMCP != nil {
-                let b = NSButton(title: "MCP Manager…", target: self, action: #selector(openMCPClicked))
-                b.bezelStyle = .rounded; b.sizeToFit(); buttons.append(b)
-            }
-            let row = NSStackView(views: buttons)
-            row.orientation = .horizontal
-            row.spacing = 6
-            row.frame.size = row.fittingSize
-            accessory.view = row
-            accessory.layoutAttribute = .right
-            win.addTitlebarAccessoryViewController(accessory)
-        }
         buildUI(win)
     }
 
@@ -669,128 +665,194 @@ final class SettingsWindowController: NSWindowController {
     }
 
     private func buildUI(_ win: NSWindow) {
-        let band = Self.providersBand
-        let v = NSView(frame: win.contentView!.bounds)
-        v.autoresizingMask = [.width, .height]
-        func addLabel(_ text: String, y: CGFloat) -> NSTextField {
+        let root = SettingsFlippedView(frame: win.contentView!.bounds)
+        root.autoresizingMask = [.width, .height]
+        settingsScroll = NSScrollView()
+        settingsScroll.hasVerticalScroller = true
+        settingsScroll.autohidesScrollers = true
+        settingsScroll.borderType = .noBorder
+        settingsScroll.drawsBackground = false
+        settingsBody = SettingsFlippedView()
+        settingsScroll.documentView = settingsBody
+        root.addSubview(settingsScroll)
+
+        func label(_ text: String, heading: Bool = false) -> NSTextField {
             let l = NSTextField(labelWithString: text)
-            l.frame = NSRect(x: 24, y: y + band, width: 120, height: 22)
-            l.font = .systemFont(ofSize: 12.5, weight: .medium)
-            v.addSubview(l)
+            l.font = .systemFont(ofSize: heading ? 16 : 12.5, weight: heading ? .semibold : .medium)
+            l.setAccessibilityLabel(text)
+            settingsBody.addSubview(l)
             return l
         }
-        let presetLabel = addLabel("AI Preset:", y: 366)
-        presetPopup = NSPopUpButton(frame: NSRect(x: 150, y: 363 + band, width: 320, height: 26))
+        func check(_ text: String) -> NSButton {
+            let b = NSButton(checkboxWithTitle: text, target: nil, action: nil)
+            b.setAccessibilityLabel(text)
+            settingsBody.addSubview(b)
+            return b
+        }
+        let pane = ProvidersPaneView(frame: .zero, store: paneStore,
+            onOpenProviders: { [weak self] in
+                if let cb = self?.onOpenProviders { cb() }
+                else { self?.openBuiltinProviderWindow() }
+            })
+        pane.onImportLegacy = { [weak self] in self?.importLegacyFromFields() }
+        // NSScrollView may draw beyond its nominal bounds when caching an
+        // unshown native hierarchy. Clip the embedded provider content and
+        // put its neighboring native controls above it in drawing order.
+        pane.clipsToBounds = true
+        settingsBody.addSubview(pane)
+        providersPane = pane
+        pane.onPreferredHeightChanged = { [weak self] _ in self?.layoutSettings() }
+        bodyHeading = label("AI Providers", heading: true)
+        templateToggle = check("Connection template (no key)")
+        templateToggle.target = self; templateToggle.action = #selector(toggleLegacy)
+        templateToggle.setAccessibilityLabel("Show or hide optional connection template fields")
+
+        let presetLabel = label("AI Preset")
+        presetPopup = NSPopUpButton()
         presetPopup.addItems(withTitles: ["Z.ai Coding Plan (glm-5.3-flash)", "Agnes (agnes-3.0-flash)", "Local Ollama", "Custom"])
-        presetPopup.target = self
-        presetPopup.action = #selector(presetChanged)
-        v.addSubview(presetPopup)
-
-        let urlLabel = addLabel("Base URL:", y: 328)
-        urlField = NSTextField(frame: NSRect(x: 150, y: 326 + band, width: 320, height: 24))
-        v.addSubview(urlField)
-
-        let modelLabel = addLabel("Main Model:", y: 294)
-        modelField = NSTextField(frame: NSRect(x: 150, y: 292 + band, width: 320, height: 24))
-        v.addSubview(modelField)
-
-        let fallbackLabel = addLabel("Fallback Model:", y: 260)
-        fallbackField = NSTextField(frame: NSRect(x: 150, y: 258 + band, width: 320, height: 24))
-        v.addSubview(fallbackField)
-
+        presetPopup.target = self; presetPopup.action = #selector(presetChanged)
+        presetPopup.setAccessibilityLabel("Connection template preset")
+        settingsBody.addSubview(presetPopup)
+        let urlLabel = label("Base URL")
+        urlField = NSTextField(); urlField.setAccessibilityLabel("Connection template base URL")
+        settingsBody.addSubview(urlField)
+        let modelLabel = label("Main Model")
+        modelField = NSTextField(); modelField.setAccessibilityLabel("Connection template main model")
+        settingsBody.addSubview(modelField)
+        let fallbackLabel = label("Fallback Model")
+        fallbackField = NSTextField(); fallbackField.setAccessibilityLabel("Connection template fallback model")
+        settingsBody.addSubview(fallbackField)
         let providerHint = NSTextField(wrappingLabelWithString:
             "Template only. Set keys in AI Providers; old settings are not imported.")
-        providerHint.frame = NSRect(x: 150, y: 218 + band, width: 320, height: 38)
         providerHint.font = .systemFont(ofSize: 11)
         providerHint.textColor = .secondaryLabelColor
-        v.addSubview(providerHint)
-
-        // Progressive disclosure: template fields, never a plaintext key.
+        settingsBody.addSubview(providerHint)
+        copyButton = NSButton(title: "Copy URL + Models", target: self, action: #selector(copySummary))
+        copyButton.bezelStyle = .rounded
+        settingsBody.addSubview(copyButton)
         legacyViews = [presetLabel, presetPopup, urlLabel, urlField,
-                       modelLabel, modelField, fallbackLabel, fallbackField, providerHint]
+                       modelLabel, modelField, fallbackLabel, fallbackField, providerHint, copyButton]
 
-        addLabel("Control Mode:", y: 190)
-        targetPopup = NSPopUpButton(frame: NSRect(x: 150, y: 187 + band, width: 320, height: 26))
+        controlHeading = label("Control & voice", heading: true)
+        controlLabel = label("Control mode")
+        targetPopup = NSPopUpButton()
         targetPopup.addItems(withTitles: ["Live Mac Control (Agent!)", "Sandbox"])
-        v.addSubview(targetPopup)
+        targetPopup.setAccessibilityLabel("Control mode")
+        settingsBody.addSubview(targetPopup)
+        liveCheck = check("Live Voice Mode (auto-send after 1.4s silence)")
+        loopCheck = check("Continuous hands-free re-arm")
+        loopCheck.toolTip = "Say stop to end the continuous voice loop."
+        speakCheck = check("Speak confirmations (echo-suppressed TTS)")
+        localCheck = check("Reviewed local app opening (background)")
 
-        liveCheck = NSButton(checkboxWithTitle: "Live Voice Mode (auto-send after 1.4s silence)", target: nil, action: nil)
-        liveCheck.frame = NSRect(x: 150, y: 154 + band, width: 330, height: 22)
-        v.addSubview(liveCheck)
-
-        loopCheck = NSButton(checkboxWithTitle: "Continuous hands-free re-arm (say \"stop\" to end)", target: nil, action: nil)
-        loopCheck.frame = NSRect(x: 150, y: 128 + band, width: 330, height: 22)
-        v.addSubview(loopCheck)
-
-        speakCheck = NSButton(checkboxWithTitle: "Speak confirmations (echo-suppressed TTS)", target: nil, action: nil)
-        speakCheck.frame = NSRect(x: 150, y: 102 + band, width: 330, height: 22)
-        v.addSubview(speakCheck)
-
-        localCheck = NSButton(checkboxWithTitle: "Reviewed local app opening (background)", target: nil, action: nil)
-        localCheck.frame = NSRect(x: 150, y: 76 + band, width: 330, height: 22)
-        v.addSubview(localCheck)
-
-        // LANE-SET native section break + AI Providers pane.
-        let sep = NSBox()
-        sep.boxType = .separator
-        sep.frame = NSRect(x: 20, y: 324, width: 460, height: 4)
-        v.addSubview(sep)
-
-        let sectionLabel = NSTextField(labelWithString: "AI Providers")
-        sectionLabel.frame = NSRect(x: 24, y: 330, width: 200, height: 18)
-        sectionLabel.font = .systemFont(ofSize: 12.5, weight: .semibold)
-        sectionLabel.setAccessibilityLabel("AI Providers section")
-        v.addSubview(sectionLabel)
-
-        let legacyToggle = NSButton(checkboxWithTitle: "Connection template (no key)", target: self, action: #selector(toggleLegacy))
-        legacyToggle.frame = NSRect(x: 240, y: 330, width: 240, height: 18)
-        legacyToggle.font = .systemFont(ofSize: 11)
-        legacyToggle.setAccessibilityLabel("Show or hide optional connection template fields")
-        v.addSubview(legacyToggle)
-
-        let paneFrame = NSRect(x: 24, y: 56, width: 452, height: 260)
-        let pane = ProvidersPaneView(
-            frame: paneFrame,
-            store: paneStore,
-            onOpenProviders: { [weak self] in
-                if let cb = self?.onOpenProviders {
-                    cb()
-                } else {
-                    self?.openBuiltinProviderWindow()
-                }
+        // Management actions belong to the form, never the title bar.
+        if onOpenMemory != nil || onOpenMCP != nil {
+            managerHeading = label("Local tools", heading: true)
+            if onOpenMemory != nil {
+                let b = NSButton(title: "Memory Manager…", target: self, action: #selector(openMemoryClicked))
+                b.bezelStyle = .rounded; b.setAccessibilityLabel("Open Memory Manager")
+                settingsBody.addSubview(b); memoryButton = b
             }
-        )
-        pane.onImportLegacy = { [weak self] in self?.importLegacyFromFields() }
-        v.addSubview(pane)
-        providersPane = pane
-
-        let copyBtn = NSButton(title: "Copy URL + Models", target: self, action: #selector(copySummary))
-        copyBtn.frame = NSRect(x: 24, y: 24, width: 150, height: 30)
-        v.addSubview(copyBtn)
-
-        let saveBtn = NSButton(title: "Save", target: self, action: #selector(saveClicked))
-        saveBtn.bezelStyle = .rounded
-        saveBtn.keyEquivalent = "\r"
-        saveBtn.frame = NSRect(x: 380, y: 24, width: 90, height: 30)
-        v.addSubview(saveBtn)
-
-        statusField = NSTextField(labelWithString: "")
-        statusField.frame = NSRect(x: 184, y: 30, width: 188, height: 18)
+            if onOpenMCP != nil {
+                let b = NSButton(title: "MCP Manager…", target: self, action: #selector(openMCPClicked))
+                b.bezelStyle = .rounded; b.setAccessibilityLabel("Open MCP Manager")
+                settingsBody.addSubview(b); mcpButton = b
+            }
+        }
+        footerLine = NSBox(); footerLine.boxType = .separator
+        root.addSubview(footerLine)
+        saveButton = NSButton(title: "Save", target: self, action: #selector(saveClicked))
+        saveButton.bezelStyle = .rounded
+        saveButton.keyEquivalent = "\r"
+        saveButton.setAccessibilityLabel("Save SoloDive preferences")
+        root.addSubview(saveButton)
+        statusField = NSTextField(wrappingLabelWithString: "")
         statusField.font = .systemFont(ofSize: 11)
         statusField.textColor = .secondaryLabelColor
-        v.addSubview(statusField)
-
-        win.contentView = v
+        root.addSubview(statusField)
+        win.contentView = root
         syncFromConfig()
-        pane.refresh()
         applyLegacyHidden()
+        pane.refresh()
+        layoutSettings()
     }
 
-    /// Beginner default hides the optional connection template fields.
-    /// Explicit import uses only user-entered provider metadata.
+    private func layoutSettings(resetScroll: Bool = false) {
+        guard !isLayingOutSettings, let root = window?.contentView,
+              settingsScroll != nil, footerLine != nil else { return }
+        isLayingOutSettings = true
+        defer { isLayingOutSettings = false }
+        let width = root.bounds.width, height = root.bounds.height
+        let footer: CGFloat = 54, pad: CGFloat = 20
+        settingsScroll.frame = NSRect(x: 0, y: 0, width: width, height: max(1,height-footer))
+        footerLine.frame = NSRect(x: 0, y: height-footer, width: width, height: 1)
+        statusField.frame = NSRect(x: pad, y: height-footer+8, width: max(1,width-132), height: 36)
+        saveButton.frame = NSRect(x: width-pad-88, y: height-footer+11, width: 88, height: 30)
+        let docWidth = settingsScroll.contentSize.width
+        let w = max(1, docWidth - 2*pad)
+        var y: CGFloat = 18
+        func place(_ view: NSView, height h: CGFloat, gap: CGFloat = 6) {
+            view.frame = NSRect(x: pad, y: y, width: w, height: h)
+            y += h + gap
+        }
+        func fieldRow(_ label: NSView, _ field: NSView) {
+            let labelW: CGFloat = 112
+            if w >= 325 {
+                label.frame = NSRect(x: pad, y: y+4, width: labelW, height: 22)
+                field.frame = NSRect(x: pad+labelW+8, y: y, width: w-labelW-8, height: 26)
+                y += 32
+            } else {
+                place(label, height: 18, gap: 3)
+                place(field, height: 26)
+            }
+        }
+        place(bodyHeading, height: 24)
+        if let pane = providersPane {
+            // Give the actual provider form its current width first. Fit small
+            // provider lists; bound long lists/forms with their own scroll.
+            pane.frame = NSRect(x:pad,y:y,width:w,height:260)
+            pane.needsLayout = true
+            pane.layoutSubtreeIfNeeded()
+            place(pane, height: min(320,max(150,pane.preferredContentHeight)), gap: 9)
+        }
+        place(templateToggle, height: 22, gap: 10)
+        if legacyRevealed {
+            for i in stride(from: 0, to: 8, by: 2) { fieldRow(legacyViews[i], legacyViews[i+1]) }
+            place(legacyViews[8], height: 38)
+            copyButton.frame = NSRect(x: pad, y: y, width: 150, height: 26)
+            y += 36
+        }
+        place(controlHeading, height: 24)
+        fieldRow(controlLabel, targetPopup)
+        for item in [liveCheck!, loopCheck!, speakCheck!, localCheck!] {
+            place(item, height: 22, gap: 4)
+        }
+        if let managerHeading {
+            y += 8
+            place(managerHeading, height: 24)
+            let buttons = [memoryButton,mcpButton].compactMap { $0 }
+            if buttons.count == 2 && w >= 326 {
+                let buttonW = (w-10)/2
+                for (i,b) in buttons.enumerated() {
+                    b.frame = NSRect(x: pad+CGFloat(i)*(buttonW+10), y:y, width:buttonW,height:30)
+                }
+                y += 36
+            } else {
+                for b in buttons { place(b,height:30) }
+            }
+        }
+        let contentHeight = y+12
+        settingsBody.frame = NSRect(x:0,y:0,width:docWidth,height:contentHeight)
+        // Reset only on the explicit disclosure transition to prevent clipping
+        // or jumping into a now-hidden range. Ordinary resize preserves scroll.
+        if resetScroll { settingsScroll.contentView.scroll(to: .zero) }
+        settingsScroll.reflectScrolledClipView(settingsScroll.contentView)
+    }
+
     private func applyLegacyHidden() {
-        for view in legacyViews { view.isHidden = legacyRevealed == false }
-        // Separator + section title stay. Toggle always visible.
+        for view in legacyViews { view.isHidden = !legacyRevealed }
+        templateToggle.state = legacyRevealed ? .on : .off
+        layoutSettings(resetScroll: true)
     }
 
     @objc private func toggleLegacy() {
@@ -919,6 +981,7 @@ final class SettingsWindowController: NSWindowController {
 }
 
 extension SettingsWindowController: NSWindowDelegate {
+    func windowDidResize(_ notification: Notification) { layoutSettings() }
     func windowDidBecomeKey(_ notification: Notification) {
         // Pick up edits made in ProviderSettingsWindowController.
         providersPane?.refresh()
@@ -928,6 +991,13 @@ extension SettingsWindowController: NSWindowDelegate {
 #if AGENT_TEST
 // LANE-SET observation only. Same-file private access. No production behavior.
 extension SettingsWindowController {
+    var qaSettingsBody: NSView { settingsBody }
+    var qaSettingsScroll: NSScrollView { settingsScroll }
+    var qaSettingsManagerButtons: [NSButton] { [memoryButton,mcpButton].compactMap{$0} }
+    var qaSettingsLegacyViews: [NSView] { legacyViews }
+    var qaSettingsFooterSave: NSButton { saveButton }
+    func qaSettingsLayout() { layoutSettings() }
+    func qaToggleLegacy() { toggleLegacy() }
     var qaBuiltinProviderWCIsNil: Bool { builtinProviderWC == nil }
     var qaPaneExists: Bool { providersPane != nil }
     var qaOpenButtonTitle: String? { providersPane?.openButton.title }
@@ -982,6 +1052,34 @@ final class DraggableAppIconView: NSView, NSDraggingSource {
     }
 }
 
+// Explicit click target for the compact readiness label, including the first
+// click on a nonactivating panel. No global mouse monitor or event synthesis.
+final class SetupFirstClickButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    static func make(frame: NSRect, target: AnyObject, action: Selector) -> SetupFirstClickButton {
+        let button = SetupFirstClickButton(frame: frame)
+        button.title = ""
+        button.isBordered = false
+        button.target = target
+        button.action = action
+        button.setAccessibilityLabel("Fix Setup — Enable Accessibility")
+        button.toolTip = "Open SoloDive setup and grant Accessibility in System Settings"
+        button.autoresizingMask = [.width, .height]
+        button.isHidden = true
+        return button
+    }
+}
+
+enum SetupClickRoute: Equatable {
+    case blocked, normal, showAccessibility
+    static func decide(held: Bool, fixture: Bool, textOnly: Bool, trusted: Bool) -> Self {
+        if held || fixture { return .blocked }
+        return !textOnly && !trusted ? .showAccessibility : .normal
+    }
+    static let accessibilityPane = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+}
+
 final class MagicWizardWindowController: NSWindowController {
     private var headerLabel: NSTextField!
     private var subtitleLabel: NSTextField!
@@ -989,6 +1087,13 @@ final class MagicWizardWindowController: NSWindowController {
     private var primaryBtn: NSButton!
     private var pollTimer: Timer?
     private var onAllReady: (() -> Void)?
+    #if AGENT_TEST
+    private var qaAXTrusted: Bool?
+    private var qaPaneRequests: [String] = []
+    var qaPrimaryTitle: String { primaryBtn.title }
+    var qaPrimaryButton: NSButton { primaryBtn }
+    var qaRequestedPanes: [String] { qaPaneRequests }
+    #endif
 
     private struct CheckRow {
         let title: String
@@ -999,15 +1104,19 @@ final class MagicWizardWindowController: NSWindowController {
         let action: (() -> Void)?
     }
 
-    init(onAllReady: @escaping () -> Void) {
+    init(qaSyntheticAX: Bool? = nil, onAllReady: @escaping () -> Void) {
         self.onAllReady = onAllReady
+        #if AGENT_TEST
+        self.qaAXTrusted = qaSyntheticAX
+        #endif
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 390),
             styleMask: [.titled, .closable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        win.title = "Agent! Magic Setup Wizard"
+        win.title = "SoloDive Setup"
+        win.isReleasedWhenClosed = false
         win.titlebarAppearsTransparent = true
         win.appearance = NSAppearance(named: .darkAqua)
         win.isMovableByWindowBackground = true
@@ -1015,6 +1124,13 @@ final class MagicWizardWindowController: NSWindowController {
         super.init(window: win)
         buildUI()
         refresh()
+    }
+
+    func present() {
+        refresh()
+        showWindow(nil)
+        window?.center()
+        window?.makeKeyAndOrderFront(nil)
         startPolling()
     }
 
@@ -1032,13 +1148,13 @@ final class MagicWizardWindowController: NSWindowController {
         bg.appearance = NSAppearance(named: .darkAqua)
         cv.addSubview(bg)
 
-        headerLabel = NSTextField(labelWithString: "Checking Agent! Permissions…")
+        headerLabel = NSTextField(labelWithString: "Checking SoloDive permissions…")
         headerLabel.frame = NSRect(x: 24, y: 326, width: 472, height: 26)
         headerLabel.font = .systemFont(ofSize: 18, weight: .bold)
         headerLabel.textColor = .white
         bg.addSubview(headerLabel)
 
-        subtitleLabel = NSTextField(labelWithString: "Live status updates automatically as you toggle switches in System Settings.")
+        subtitleLabel = NSTextField(labelWithString: "Accessibility is required for Agent! integration; voice and screen are optional.")
         subtitleLabel.frame = NSRect(x: 24, y: 302, width: 472, height: 18)
         subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
         subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.70)
@@ -1068,32 +1184,32 @@ final class MagicWizardWindowController: NSWindowController {
     }
 
     private func gatherChecks() -> [CheckRow] {
-        let axOK = AXIsProcessTrusted()
-        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        let micOK = (micStatus == .authorized)
-        let speechStatus = SFSpeechRecognizer.authorizationStatus()
-        let speechOK = (speechStatus == .authorized)
-        let agentRunning = !NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "Agent.app.toddbruss" }.isEmpty
-        let cursorRunning = !NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "com.local.agent-cursor-overlay" }.isEmpty
-        let appsOK = agentRunning && cursorRunning
-        let screenOK: Bool = {
-            if CGPreflightScreenCaptureAccess() { return true }
-            let errPath = agentTestDir().appendingPathComponent("Library/Application Support/Agent/task_history.json")
-            if let data = try? Data(contentsOf: errPath),
-               let str = String(data: data.suffix(2500), encoding: .utf8)?.lowercased(),
-               str.contains("screen recording permission") {
-                return false
+        // One observation per refresh. AGENT_TEST feeds the same production
+        // five-row UI from synthetic values without touching permissions.
+        let observed: (Bool, AVAuthorizationStatus, SFSpeechRecognizerAuthorizationStatus, Bool, Bool, Bool) = {
+            #if AGENT_TEST
+            if let trusted = qaAXTrusted {
+                return (trusted, .denied, .denied, false, false, false)
             }
-            return agentRunning
+            #endif
+            return (AXIsProcessTrusted(), AVCaptureDevice.authorizationStatus(for: .audio),
+                SFSpeechRecognizer.authorizationStatus(),
+                NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "Agent.app.toddbruss" },
+                NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.local.agent-cursor-overlay" },
+                CGPreflightScreenCaptureAccess())
         }()
+        let (axOK, micStatus, speechStatus, agentRunning, cursorRunning, screenOK) = observed
+        let micOK = micStatus == .authorized
+        let speechOK = speechStatus == .authorized
+        let appsOK = agentRunning && cursorRunning
 
         return [
             CheckRow(
                 title: "SoloDive Accessibility",
-                detail: axOK ? "Granted — can submit tasks into Agent!" : "Click Enable Accessibility, then add \(Bundle.main.bundleURL.path)",
+                detail: axOK ? "Granted to SoloDive" : "Add SoloDive with + if missing, then enable its switch",
                 ok: axOK,
-                actionTitle: "Open Accessibility",
-                paneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                actionTitle: "Enable Accessibility",
+                paneURL: SetupClickRoute.accessibilityPane,
                 action: {
                     // User-click opens the pane via rowAction. No AX system prompt.
                 }
@@ -1123,35 +1239,20 @@ final class MagicWizardWindowController: NSWindowController {
                 }
             ),
             CheckRow(
-                title: "Screen Recording (Agent! Desktop View)",
-                detail: screenOK ? "Active for Agent! ✓ (drag Agent! icon below if needed)" : "Drag Agent! icon into Screen & System Audio Recording",
+                title: "Screen Recording (optional)",
+                detail: screenOK ? "Granted to SoloDive" : "Optional — enable separately if needed",
                 ok: screenOK,
                 actionTitle: "Open Screen Rec",
                 paneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-                action: { _ = CGRequestScreenCaptureAccess() }
+                action: nil
             ),
             CheckRow(
                 title: "Companion Apps (Agent! + 2nd Cursor)",
                 detail: appsOK ? "Agent! and Agent! Cursor running ✓" : "Use Open Agent! separately (may resume saved tasks)",
                 ok: appsOK,
-                actionTitle: "Start Cursor",
+                actionTitle: "Optional",
                 paneURL: nil,
-                action: {
-                    for (id, paths) in [
-                        (CompanionLaunchPolicy.cursorID, ["/Applications/Agent! Cursor.app"])
-                    ] {
-                        let plan = CompanionLaunchPolicy.decide(
-                            expectedID: id, paths: paths,
-                            running: CompanionLaunchPolicy.observedRunning(),
-                            held: wizardHeld, intent: .background,
-                            bundleIDAt: CompanionLaunchPolicy.bundleID(at:))
-                        if case .launch(let url, let activates) = plan {
-                            NSWorkspace.shared.openApplication(
-                                at: url, configuration: CompanionLaunchPolicy.configuration(activates: activates),
-                                completionHandler: nil)
-                        }
-                    }
-                }
+                action: nil
             )
         ]
     }
@@ -1188,7 +1289,7 @@ final class MagicWizardWindowController: NSWindowController {
             detail.lineBreakMode = .byTruncatingTail
             row.addSubview(detail)
 
-            if !item.ok {
+            if !item.ok && (item.action != nil || item.paneURL != nil) {
                 let btn = NSButton(title: item.actionTitle, target: self, action: #selector(rowAction(_:)))
                 btn.tag = idx
                 btn.bezelStyle = .rounded
@@ -1199,16 +1300,16 @@ final class MagicWizardWindowController: NSWindowController {
             rowsStack.addArrangedSubview(row)
         }
 
-        let coreReady = checks[0].ok && checks[1].ok && checks[2].ok && checks[4].ok
+        let coreReady = checks[0].ok
         if coreReady {
-            headerLabel.stringValue = "All Core Permissions Ready ✓"
+            headerLabel.stringValue = "Accessibility granted ✓"
             headerLabel.textColor = NSColor.systemGreen
             primaryBtn.title = "Done — Start Using"
             onAllReady?()
         } else {
-            headerLabel.stringValue = "Magic Setup Wizard — Fix Highlighted Items"
+            headerLabel.stringValue = "Enable Accessibility to continue"
             headerLabel.textColor = .white
-            primaryBtn.title = "Fix Next Missing Item"
+            primaryBtn.title = "Enable Accessibility"
         }
     }
 
@@ -1217,21 +1318,24 @@ final class MagicWizardWindowController: NSWindowController {
         guard sender.tag >= 0 && sender.tag < checks.count else { return }
         let item = checks[sender.tag]
         item.action?()
-        if let p = item.paneURL, let u = URL(string: p) {
-            NSWorkspace.shared.open(u)
-        }
+        if let p = item.paneURL { openSetupPane(p) }
     }
 
     @objc private func fixNext() {
         let checks = gatherChecks()
-        if let firstMissing = checks.first(where: { !$0.ok }) {
-            firstMissing.action?()
-            if let p = firstMissing.paneURL, let u = URL(string: p) {
-                NSWorkspace.shared.open(u)
-            }
-        } else {
-            closeWizard()
+        // The primary setup action is Accessibility only; optional features
+        // must receive their own explicit row click.
+        guard let accessibility = checks.first, !accessibility.ok else {
+            closeWizard(); return
         }
+        if let p = accessibility.paneURL { openSetupPane(p) }
+    }
+
+    private func openSetupPane(_ pane: String) {
+        #if AGENT_TEST
+        if qaAXTrusted != nil { qaPaneRequests.append(pane); return }
+        #endif
+        if let url = URL(string: pane) { NSWorkspace.shared.open(url) }
     }
 
     @objc private func closeWizard() {
@@ -1437,6 +1541,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private var isListening = false
     private var accessibilityMonitorTimer: Timer?
     private var didShowAXGuideThisSession = false
+    private var setupClickButton: SetupFirstClickButton?
+    #if AGENT_TEST
+    private var qaSetupSyntheticAX: Bool?
+    func qaSetupFixture(trusted: Bool) -> SetupFirstClickButton {
+        qaSetupSyntheticAX = trusted
+        let button = SetupFirstClickButton.make(frame: NSRect(x:0,y:0,width:220,height:36),
+                                                target:self, action:#selector(openSetupFromPill))
+        button.isHidden = false
+        return button
+    }
+    var qaSetupFixtureWizard: MagicWizardWindowController? { wizardWC }
+    #endif
     private var thinkingTimer: Timer?
     private var isThinkingActive = false
     private var thinkingStartedAt = Date.distantPast
@@ -2107,6 +2223,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         todoContainer.addSubview(todoStack)
         visual.addSubview(todoContainer)
 
+        let setupButton = SetupFirstClickButton.make(frame: visual.bounds, target: self,
+                                                    action: #selector(openSetupFromPill))
+        visual.addSubview(setupButton)
+        setupClickButton = setupButton
         panel.contentView = visual
 
         let area = NSTrackingArea(
@@ -2122,6 +2242,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     @objc func mouseEntered(_ event: NSEvent) {
         islandCollapseWork?.cancel()
+        if setupClickRoute() == .showAccessibility {
+            updateReadinessGateUI()
+            // Hover is not consent. Keep the visible, clickable Setup pill.
+            return
+        }
         if isThinkingActive {
             if !isTodoRolledDown {
                 rollDownTodoList()
@@ -3401,6 +3526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     @objc func toggleVoice() {
         if agentHeld || isFixtureBuild || explicitTakeover.pausedByUser { return }
+        if setupClickRoute() == .showAccessibility { openSetupFromPill(); return }
         if isListening {
             rearmAfterTTS = false
             stopListening()
@@ -4024,7 +4150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc func toggleBubble() {
-        if agentHeld || isFixtureBuild { return }
+        let route = setupClickRoute()
+        if route == .blocked { return }
+        if route == .showAccessibility { openSetupFromPill(); return }
         if panel.isVisible && isIslandExpanded {
             rearmAfterTTS = false
             stopListening()
@@ -4035,18 +4163,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc func showBubble() {
-        if agentHeld {
-            agentEventLog("HELD startup no-show")
-            return
+        switch setupClickRoute() {
+        case .blocked: return
+        case .showAccessibility: openSetupFromPill()
+        case .normal:
+            historyIndex = -1
+            expandIsland(focusInput: true)
         }
-        historyIndex = -1
-        if !detectReadinessIssues().isEmpty {
-            updateReadinessGateUI()
-            promptAccessibilityFix(force: true)
-            startAccessibilitySelfDetect()
-            return
-        }
-        expandIsland(focusInput: true)
     }
 
     @MainActor @objc func openAgent() {
@@ -4467,11 +4590,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         return true
     }
 
+    private func setupClickRoute() -> SetupClickRoute {
+        #if AGENT_TEST
+        if let trusted = qaSetupSyntheticAX {
+            return SetupClickRoute.decide(held:false,fixture:false,textOnly:false,trusted:trusted)
+        }
+        #endif
+        return SetupClickRoute.decide(held: agentHeld, fixture: isFixtureBuild,
+                               textOnly: taskRouteMode == .textOnly,
+                               trusted: AXIsProcessTrusted())
+    }
+
+    @objc private func openSetupFromPill() {
+        guard setupClickRoute() == .showAccessibility else {
+            // Permission may have changed between paint and the click.
+            #if AGENT_TEST
+            if qaSetupSyntheticAX != nil { return }
+            #endif
+            updateReadinessGateUI()
+            return
+        }
+        #if AGENT_TEST
+        if qaSetupSyntheticAX != nil { openMagicWizard(); return }
+        #endif
+        islandCollapseWork?.cancel()
+        updateReadinessGateUI()
+        openMagicWizard()
+        startAccessibilitySelfDetect()
+    }
+
     func detectReadinessIssues() -> [(label: String, fix: String, pane: String)] {
         if taskRouteMode == .textOnly { return [] } // no desktop authority required
         var issues: [(String, String, String)] = []
         if !AXIsProcessTrusted() {
-            agentEventLog("AX passive-missing no-prompt")
             issues.append((
                 "Accessibility: MISSING",
                 "Click Enable Accessibility, then add \(Bundle.main.bundleURL.path) (old Agent! Bubble is quarantined).",
@@ -4485,12 +4636,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private func updateReadinessGateUI() {
         let issues = detectReadinessIssues()
         let ready = issues.isEmpty
+        guard input != nil, visual != nil else { return }
+        // Log only transitions. Passive detection can run from hover and
+        // timers; an unchanged missing grant must not flood event logs.
+        if let setupButton = setupClickButton, setupButton.isHidden != ready {
+            agentEventLog(ready ? "AX readiness changed ready" : "AX readiness changed missing no-prompt")
+        }
         input.isEditable = ready
+        setupClickButton?.isHidden = ready
+        orbButton?.toolTip = ready ? "Click or press ⌥M to talk" : "Fix Setup — grant Accessibility"
         if ready {
             input.placeholderString = "Ask SoloDive…"
+            if islandLabel.stringValue == "Fix Setup" {
+                islandLabel.stringValue = "Ready ✓"
+                visual.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            }
         } else {
-            input.placeholderString = "Permissions required — fix Accessibility/Screen Recording first"
+            input.placeholderString = "Accessibility required — click Fix Setup"
             islandLabel.stringValue = "Fix Setup"
+            if isIslandExpanded && !isThinkingActive && !isListening { collapseIsland() }
             visual.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.85).cgColor
         }
     }
@@ -4501,6 +4665,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         accessibilityMonitorTimer?.invalidate()
         accessibilityMonitorTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] t in
             guard let self else { t.invalidate(); return }
+            guard !self.agentHeld, !isFixtureBuild else { t.invalidate(); self.accessibilityMonitorTimer = nil; return }
             self.updateReadinessGateUI()
             if self.detectReadinessIssues().isEmpty {
                 t.invalidate()
@@ -4562,14 +4727,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc private func openMagicWizard() {
+        #if AGENT_TEST
+        if let trust = qaSetupSyntheticAX {
+            // Real controller and view construction; no activation or poll.
+            if wizardWC == nil { wizardWC = MagicWizardWindowController(qaSyntheticAX:trust) {} }
+            return
+        }
+        #endif
+        guard !agentHeld, !isFixtureBuild else { return }
         if wizardWC == nil {
             wizardWC = MagicWizardWindowController { [weak self] in
                 self?.updateReadinessGateUI()
             }
         }
         NSApp.activate(ignoringOtherApps: true)
-        wizardWC?.showWindow(nil)
-        wizardWC?.window?.makeKeyAndOrderFront(nil)
+        wizardWC?.present()
     }
 
     private func promptAccessibilityFix(force: Bool) {

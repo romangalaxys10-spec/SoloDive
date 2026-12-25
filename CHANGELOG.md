@@ -4,6 +4,13 @@ The companion tracks changes separately from its external Agent! dependency.
 
 ## Unreleased — next development preview
 
+### Fixed after live preview feedback
+- Settings: eliminate the blank space reserved for hidden template fields, keep management actions inside the window rather than overlapping its title, and make the actual window responsive and scrollable.
+- Bubble setup: make the visible Fix Setup action clickable even in the compact nonactivating panel; keep permissions optional where appropriate and let users open the ordinary macOS Accessibility pane explicitly.
+- Isolate default provider-store construction and credentials in source-level test/fixture builds.
+
+## 0.3.0-preview.1 — 2026-12-25
+
 ### Added
 - Explicit run identity and native task receipt timeline; prepare a fresh request without replay.
 - Scoped, reviewed native opening of a literal installed app. Teach can show an outline for a reviewed focused field without performing its action.
@@ -22,7 +29,7 @@ The companion tracks changes separately from its external Agent! dependency.
 - Compact provider controls and native management windows use semantic light/dark design, native keyboard/AX labels and responsive layout. Device-specific rendering remains a QA gate.
 
 ### Verification and limitations
-- Source and synthetic/offscreen tests are separate from live OS, provider and upstream behavior. Final exact-commit suite and signed artifact verification are pending; no new release or deployment is claimed.
+- Source and synthetic/offscreen tests are separate from live OS, provider and upstream behavior. The published Preview 1 passed 35 source-level suites (3,399 checks); signing and downloads were verified. Subsequent live UI feedback exposed settings and setup defects; see the fixes above.
 - Actual Agent! per-task dispatch and cancel, universal app control, automatic workflow execution, live provider/swarm, live MCP coverage and on-device notch/glass remain unverified or blocked.
 - Local memory and self-learning do not autonomously modify code, prompts or permissions. Mem0 / cloud memory is not shipped; see `docs/mem0-evaluation.md`.
 
