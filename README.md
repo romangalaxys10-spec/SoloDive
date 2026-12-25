@@ -26,12 +26,12 @@ A calm, macOS-native notch companion with a compact pill, a readable completion 
 inline follow-ups and quiet task controls. The interface is intended to feel native
 rather than like a second desktop. It is not a substitute for verifying an action.
 
-### What the next development preview includes
+### What development preview 3 includes
 
-The features below describe the implementation in this source candidate; they do not
+The features below describe the implementation in this development prerelease; they do not
 certify live compatibility, permissions or provider behavior.
 
-| Feature | Available in the candidate | Important limit |
+| Feature | Available in preview 3 | Important limit |
 |---|---|---|
 | Native Bubble | One correlated completion surface, inline follow-up, Fresh, Copy, Accept, semantic light/dark and Reduce Motion | Device notch, glass, keyboard and accessibility behavior require live QA |
 | Reviewed app opening | Literal request to open an installed app with an exact app review and one local dispatch | Not a general desktop executor; ambiguous targets or outcomes block |
@@ -63,11 +63,10 @@ certify live compatibility, permissions or provider behavior.
 
 ## Release status
 
-**0.3.0-preview.3 candidate — release verification pending.** This is not a production
-release announcement. An earlier installed companion successfully submitted a
+**0.3.0-preview.3 — development prerelease, not a production release.**
+An earlier installed companion successfully submitted a
 user-authorized Firefox launch through Agent! and displayed one correlated result.
-That observation is historical, not proof for the newer candidate or for any specific
-model.
+That observation is historical, not proof for preview 3 or for any specific model.
 
 Development with **Z.AI GLM-5.3-FLASH via ZCode**.
 
@@ -79,11 +78,15 @@ uncertain action. [Upstream boundary](docs/UPSTREAM-CAPABILITY-AUDIT.md). A manu
 draft may be copied for user-directed use in Agent!; that is not a verified companion
 execution. Local reviewed app opening, [browser URL handoff](docs/browser-navigation.md) and explicit text-only requests are distinct routes. Browser handoff is not a page-load or browsing-result check.
 
-Native rendering and isolated logic/transport tests have run on Apple silicon. The
-exact commit, complete test run, signed archive checksums and release verification
-will be recorded only when pinned. See [QA status](docs/QA.md). No broad device
-coverage, live provider/swarm/MCP certification, notarization or universal Mac app
-control is claimed. Normal permissions and user review remain required.
+Preview 3 passed **36 isolated suites, 3,978 checks, zero failures** on Apple silicon.
+Gemini independently reviewed and approved the final synthetic native setup,
+text-only composer (light/dark) and browser review (light/dark); merged render
+outputs matched the approved fixtures byte-for-byte. Both companion bundles are
+ad-hoc signed and passed strict signature and ZIP checksum verification.
+The exact source revision and artifact checksums are recorded in release metadata.
+See [QA status](docs/QA.md). No broad device coverage, live browser page-load,
+provider/swarm/MCP certification, notarization or universal Mac app control is
+claimed. Normal permissions and user review remain required.
 
 ## Quick start
 

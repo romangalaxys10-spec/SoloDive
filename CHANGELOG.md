@@ -2,7 +2,7 @@
 
 The companion tracks changes separately from its external Agent! dependency.
 
-## 0.3.0-preview.3 — candidate, unreleased
+## 0.3.0-preview.3 — development prerelease
 
 ### Added
 - Typed text-only chat can be selected directly in the setup wizard without granting Accessibility. Desktop control and global hotkey setup remain gated, and text-only AI requests still require separate provider review.
@@ -13,7 +13,9 @@ The companion tracks changes separately from its external Agent! dependency.
 - Provider billing classification is endpoint-specific: the exact documented Z.AI coding-plan HTTPS endpoint is distinct from general API and other endpoints. Other destinations require explicit external/paid consent and bounded cost policy. Existing configuration alone does not authorize a request.
 
 ### Verification
-- Candidate source and synthetic/native-view tests are not live browser, provider, upstream or desktop certification. Exact release revision and artifact checksums remain subject to release verification.
+- Full isolated verification: **36 suites, 3,978 checks passed, zero failures**. Both complete companion bundles built, ad-hoc signed, and passed strict signature and archive checksum verification.
+- Gemini independently approved synthetic native setup, text-only composer and browser-review visuals; exact merged renders matched the approved fixtures. These tests do not certify live browser page loading, providers, upstream Agent! or desktop automation.
+- This is a development prerelease, not notarized or production-certified. Exact source revision and artifact checksums are recorded in release metadata.
 
 ## 0.3.0-preview.2 — 2026-12-25
 

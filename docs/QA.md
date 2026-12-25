@@ -1,13 +1,16 @@
 # Verification ledger
 
-**Historical preview evidence below.** For the next candidate, the exact-commit all-suite run, signed build hashes and live validation have not yet been pinned. No new release or complete test total is asserted here.
+## 0.3.0-preview.3 development prerelease
 
-Snapshot: see SNAPSHOT.txt. Local build/logic/render results will be appended below; the earlier working installed version is a separate binary, not proof for a newer checkout.
+- Apple silicon / macOS development toolchain: **36 isolated suites, 3,978 passing checks, zero failures**. The full suite completed with four-way isolated scheduling, not a sum of partial runs.
+- Both complete companion bundles built and passed strict ad-hoc signature verification. Release ZIP checksums verified. The exact tested commit, build SOURCE_REVISION and SHA256SUMS are recorded in release metadata.
+- Gemini independently reviewed the synthetic native setup wizard, compact text-only composer in light/dark and reviewed browser URL alert in light/dark. All five merged fixture outputs matched the approved renders byte-for-byte. Visual signoff is not live automation certification; raw local QA images and diagnostic files are not release assets.
+- Actual source-level regressions cover one setup presentation, visible-wizard coalescing, explicit reopening, normal Settings-only Accessibility action, typed chat without Accessibility, persistent drafts, one-use browser/URL review, malformed addresses, duplicate/replay rejection, wrong target, Stop and late callback handling, and endpoint-specific provider billing/consent.
+- This is a development prerelease, not notarized. The reviewed browser route proves only an attributed URL handoff, **not** successful page load or contents. Actual live macOS permission grants, keyboard focus, device notch rendering, provider calls/spend, upstream Agent! task control, broad app/OS coverage and live MCP/swarm execution are not certified by these tests. No production apps or real provider requests were launched for this build verification.
 
-- Earlier local install: one user-authorized Firefox task successfully confirmed via Agent! AX and one result shown. Backend should not steal focus; that remains a validation gate for the background-first change.
-- Earlier native visual fixture rendered a completion card on the actual notch and closed without dispatching a task, granting permission or changing safety hold.
-- Earlier native render tests used synthetic data. Raw QA images and diagnostic evidence are not approved for release publication.
-- No notarized release, broad device coverage or live provider/swarm certification.
+## Historical evidence
+
+An earlier installed companion successfully submitted one user-authorized Firefox task through Agent! and showed a correlated result. An earlier native visual fixture rendered a completion card on the actual notch without dispatching a task or changing permission or safety state. Those observations concern different builds, not Preview 3 certification.
 
 ## Repository snapshot build and offline checks (2026-12-24/25)
 

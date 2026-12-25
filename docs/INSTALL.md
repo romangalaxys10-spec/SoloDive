@@ -1,6 +1,6 @@
 # Installation, permissions and rollback
 
-This is an **ad-hoc signed development build, not notarized**. The next preview
+This is the **0.3.0-preview.3 ad-hoc signed development prerelease, not notarized**. It
 does not certify every Mac application or an autonomous Agent! backend. Do not bypass
 OS warnings, alter permission databases, or disable security. If normal launch is
 blocked, build from reviewed source on your own Mac or wait for a notarized release.
