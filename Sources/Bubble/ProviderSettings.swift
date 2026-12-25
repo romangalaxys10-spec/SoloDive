@@ -13,7 +13,7 @@ private final class ProviderSettingsContent: NSView { override var isFlipped: Bo
 /// - A checkbox is not consent: endpoint, model, data sent, per-run cost and
 ///   opt-in are shown together. Revocation (opt-in off, disable, key delete)
 ///   marks the route not-ready on the next store-backed evaluation.
-/// - Connection test is an explicitly disabled button: "live test disabled".
+/// - Connection testing is unavailable; a plain status label makes no false affordance.
 /// - Swarm copy: "Optional per-run comparison of explicitly configured models; advisory only."
 /// - Add/Edit/Remove still use the existing ProviderStore commands.
 final class ProviderSettingsWindowController: NSWindowController, NSWindowDelegate {
@@ -35,14 +35,14 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
     private(set) var swarmField: NSTextField!
     private(set) var consentField: NSTextField!
     private(set) var chainField: NSTextField!
-    private(set) var liveTestButton: NSButton!
+    private(set) var liveTestStatus: NSTextField!
     private(set) var moveUpButton: NSButton!
     private(set) var moveDownButton: NSButton!
     /// Optional injected runtime. When nil, the window shows the static honest status.
     var runtime: SoloDiveRuntime?
 
     static let swarmCopy = "Optional: compare AI models on a text-only task. Their answers are advisory, not actions."
-    static let liveTestTitle = "Connection not tested"
+    static let liveTestTitle = "Live connection testing is unavailable."
     static let checkboxNote =
         "Optional text-only settings. Each request still asks you to review its exact text, destinations and estimated cost before sending. Switching permission off blocks future requests."
     private var body: ProviderSettingsContent!
@@ -261,9 +261,8 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         agentField=label("");agentField.setAccessibilityLabel("Agent control availability")
         integrationField=label("");integrationField.setAccessibilityLabel("Text-only connection status")
         swarmField=label(Self.swarmCopy)
-        liveTestButton=NSButton(title:Self.liveTestTitle,target:nil,action:nil)
-        liveTestButton.isEnabled=false;liveTestButton.setAccessibilityLabel(Self.liveTestTitle)
-        body.addSubview(liveTestButton)
+        liveTestStatus=label(Self.liveTestTitle)
+        liveTestStatus.setAccessibilityLabel(Self.liveTestTitle)
         win.contentView=root
         layoutForm()
     }
@@ -343,7 +342,7 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         }
         y += 4;text(statusHeading)
         for f in [routeField!,errField!,agentField!,integrationField!,swarmField!]{text(f)}
-        group([liveTestButton])
+        text(liveTestStatus)
         body.frame=NSRect(x:0,y:0,width:width,height:y+4)
         outerScroll.reflectScrolledClipView(outerScroll.contentView)
     }
@@ -373,7 +372,7 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
             : SoloDiveRuntime.statusText(for:runtime)
         swarmField.stringValue=Self.swarmCopy
         chainField.stringValue="Backup models: "+ProviderReadiness.groupedChainSummary(store.store.fallbacks,store:store)
-        liveTestButton.title=Self.liveTestTitle;liveTestButton.isEnabled=false
+        liveTestStatus.stringValue=Self.liveTestTitle
         loadSelectedEditor()
         updateMoveAccessibility()
         layoutForm()

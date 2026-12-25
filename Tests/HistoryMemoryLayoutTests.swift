@@ -49,7 +49,12 @@ import AppKit
                 c("\(label) scroll root inside window",fits(root.scroller.frame,root.bounds))
                 c("\(label) status footer visible",fits(root.statusHeader.frame,root.bounds) && fits(root.statusScroller.frame,root.bounds))
                 c("\(label) long status scrolls without truncating",controls.message.stringValue==long && controls.message.frame.height>root.statusScroller.frame.height)
-                c("\(label) rows full width without 560 min",abs(controls.items.frame.width-(doc.frame.width-36))<1)
+                let refresh=buttons.first{$0.title=="Refresh"}!
+                c("\(label) responsive picker and refresh do not overlap",
+                    controls.items.frame.width>=min(220,doc.frame.width-36)-1 &&
+                    !controls.items.frame.intersects(refresh.frame) &&
+                    fits(controls.items.frame,doc.bounds) && fits(refresh.frame,doc.bounds))
+                c("\(label) explicit scroll cue visible",root.statusHeader.stringValue.contains("Scroll for more controls"))
                 c("\(label) long note exact",controls.notes.string==long && controls.notes.frame.height>=185)
                 c("\(label) scrollable document",doc.contentHeight>root.scroller.contentSize.height)
                 flows.append(doc.actionRows)
@@ -65,7 +70,11 @@ import AppKit
             let editorScroll=controls.notes.enclosingScrollView!
             let save=buttons.first{$0.title==(mode == .history ? "Save reviewed note":"Edit as candidate")}!
             c("\(name) explicit save before editor and visible at standard height",save.frame.maxY<editorScroll.frame.minY && save.frame.maxY<root.scroller.contentSize.height)
-            c("\(name) review editor begins within standard viewport",editorScroll.frame.minY<root.scroller.contentSize.height)
+            let lineHeight=controls.notes.layoutManager?.defaultLineHeight(for:controls.notes.font ?? .systemFont(ofSize:13)) ?? 18
+            // Two non-empty lines may have a blank separator. Leave 8pt
+            // at the clip edge below the third physical line's descenders.
+            let noteEnd=editorScroll.frame.minY+controls.notes.textContainerInset.height+ceil(lineHeight*3)+8
+            c("\(name) first two note lines and descender padding above footer",noteEnd<=root.scroller.contentSize.height)
             root.frame=NSRect(x:0,y:0,width:420,height:350);root.reflow()
             let opening=buttons.first{$0.title=="Open scope"}!
             c("\(name) open scope fully reachable at narrow size",opening.frame.maxY<=root.scroller.contentSize.height)

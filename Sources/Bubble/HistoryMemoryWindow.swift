@@ -244,6 +244,13 @@ final class HistoryMemoryRootView:NSView {
         let docHeight=max(1,h-footerHeight)
         scroller.frame=NSRect(x:0,y:0,width:w,height:docHeight)
         document.reflow(width:max(1,scroller.contentSize.width))
+        // Overlay scrollbars can be hidden by the system when idle. A
+        // persistent cue indicates more controls without saying they are
+        // always below the current scroll position.
+        let footerLabel=document.contentHeight>scroller.contentSize.height+1
+            ? "Local status · Scroll for more controls" : "Local status"
+        statusHeader.stringValue=footerLabel
+        statusHeader.setAccessibilityLabel(footerLabel)
         scroller.reflectScrolledClipView(scroller.contentView)
         rule.frame=NSRect(x:18,y:docHeight+3,width:statusWidth,height:1)
         statusHeader.frame=NSRect(x:18,y:docHeight+10,width:statusWidth,height:16)
@@ -416,11 +423,13 @@ final class HistoryMemoryWindowController: NSWindowController {
             (mode == .history ? HistoryStatus.allCases.map(\.rawValue) : LessonStatus.allCases.map(\.rawValue)))
         filter.target=actionTarget;filter.action=#selector(refresh)
         layout.append(.fields([L.field("Search",control:query),L.field("Status filter",control:filter,maxWidth:230)]))
-        layout.append(.actions([button("Refresh",#selector(refresh))]))
         items.target=actionTarget;items.action=#selector(chooseRow)
         items.cell?.lineBreakMode = .byTruncatingTail
-        layout.append(.fields([L.field(mode == .history ? "Matching records — choose one" : "Matching lessons — choose one",control:items,
-            help:"Open this picker to browse matching items. Duplicate labels have numbered entries; selection stays bound to the private record.")]))
+        // Keep Refresh alongside the matching-item picker. Standard windows
+        // recover a full row above the editor; narrow widths wrap naturally.
+        let matching=L.field(mode == .history ? "Matching records — choose one" : "Matching lessons — choose one",control:items,
+            help:"Open this picker to browse matching items. Duplicate labels have numbered entries; selection stays bound to the private record.")
+        layout.append(.fieldActions(matching,[button("Refresh",#selector(refresh))]))
         items.setAccessibilityLabel(mode == .history ? "Matching records" : "Matching lessons")
         layout.append(.line(L.separator()))
         layout.append(.text(L.heading(mode == .history ? "Review note" : "Review candidate"),gap:5))

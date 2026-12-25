@@ -688,6 +688,7 @@ func runStatusTests(_ t: RoutingRecorder) {
     t.check("ui-live-not-offline", !uiLive.integrationField.stringValue.contains("offline transport injected"))
 
     t.check("ui-keychain-note", uiOff.statusField.stringValue.contains("macOS Keychain"))
+    t.check("ui-live-test-plain-status",uiNil.liveTestStatus.stringValue.contains("unavailable") && !uiNil.liveTestStatus.isEditable && !uiNil.liveTestStatus.isBezeled && uiNil.liveTestStatus.target == nil && uiNil.liveTestStatus.action == nil)
     t.check("ui-no-runtime-model-or-reason", !uiNil.agentField.stringValue.contains("private-"))
     #if AGENT_TEST
     let visualTmp=RoutingTmp("advanced-visual")
