@@ -616,6 +616,7 @@ final class SettingsWindowController: NSWindowController {
     private var templateToggle: NSButton!
     private var controlHeading: NSTextField!
     private var controlLabel: NSTextField!
+    private var controlExplanation: NSTextField!
     private var managerHeading: NSTextField?
     private var memoryButton: NSButton?
     private var mcpButton: NSButton?
@@ -704,9 +705,11 @@ final class SettingsWindowController: NSWindowController {
         pane.showTemplateImport = legacyRevealed
         pane.onPreferredHeightChanged = { [weak self] _ in self?.layoutSettings() }
         bodyHeading = label("AI Providers", heading: true)
-        templateToggle = check("Optional connection template (advanced)")
-        templateToggle.target = self; templateToggle.action = #selector(toggleLegacy)
-        templateToggle.setAccessibilityLabel("Show or hide optional connection template fields")
+        templateToggle = NSButton(title:"Show advanced template…",target:self,action:#selector(toggleLegacy))
+        templateToggle.bezelStyle = .rounded
+        templateToggle.setAccessibilityLabel("Show advanced connection template")
+        templateToggle.toolTip = "Optional preset import. No API key is imported."
+        settingsBody.addSubview(templateToggle)
 
         let presetLabel = label("Service preset")
         presetPopup = NSPopUpButton()
@@ -740,6 +743,10 @@ final class SettingsWindowController: NSWindowController {
         targetPopup.addItems(withTitles: ["Mac control (Agent! when available)", "Sandbox"])
         targetPopup.setAccessibilityLabel("Control mode")
         settingsBody.addSubview(targetPopup)
+        controlExplanation = NSTextField(wrappingLabelWithString:"Agent! is the separate Mac-control backend. Your text-only AI providers are managed above.")
+        controlExplanation.font = .systemFont(ofSize:11)
+        controlExplanation.textColor = .secondaryLabelColor
+        settingsBody.addSubview(controlExplanation)
         liveCheck = check("Auto-submit spoken requests (1.4s pause)")
         loopCheck = check("Keep listening after replies")
         loopCheck.toolTip = "Say stop to end the continuous voice loop."
@@ -764,6 +771,7 @@ final class SettingsWindowController: NSWindowController {
         root.addSubview(footerLine)
         saveButton = NSButton(title: "Save", target: self, action: #selector(saveClicked))
         saveButton.bezelStyle = .rounded
+        saveButton.bezelColor = .controlAccentColor
         saveButton.keyEquivalent = "\r"
         saveButton.setAccessibilityLabel("Save SoloDive preferences")
         root.addSubview(saveButton)
@@ -816,7 +824,8 @@ final class SettingsWindowController: NSWindowController {
             pane.layoutSubtreeIfNeeded()
             place(pane, height: min(320,max(150,pane.preferredContentHeight)), gap: 9)
         }
-        place(templateToggle, height: 22, gap: 10)
+        templateToggle.frame = NSRect(x:pad,y:y,width:min(w,210),height:28)
+        y += 36
         if legacyRevealed {
             for i in stride(from: 0, to: 8, by: 2) { fieldRow(legacyViews[i], legacyViews[i+1]) }
             place(legacyViews[8], height: 46)
@@ -825,6 +834,9 @@ final class SettingsWindowController: NSWindowController {
         }
         place(controlHeading, height: 24)
         fieldRow(controlLabel, targetPopup)
+        let explanationHeight = (controlExplanation.stringValue as NSString).boundingRect(with:CGSize(width:w-4,height:1000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:controlExplanation.font ?? NSFont.systemFont(ofSize:11)]).height
+        controlExplanation.preferredMaxLayoutWidth=w
+        place(controlExplanation,height:max(20,ceil(explanationHeight)+5))
         for item in [liveCheck!, loopCheck!, speakCheck!, localCheck!] {
             place(item, height: 22, gap: 4)
         }
@@ -852,7 +864,8 @@ final class SettingsWindowController: NSWindowController {
 
     private func applyLegacyHidden() {
         for view in legacyViews { view.isHidden = !legacyRevealed }
-        templateToggle.state = legacyRevealed ? .on : .off
+        templateToggle.title = legacyRevealed ? "Hide advanced template" : "Show advanced template…"
+        templateToggle.setAccessibilityLabel(legacyRevealed ? "Hide advanced connection template" : "Show advanced connection template")
         providersPane?.showTemplateImport = legacyRevealed
         layoutSettings(resetScroll: true)
     }
@@ -1008,8 +1021,22 @@ extension SettingsWindowController {
         func contains(_ view: NSView) -> Bool {
             view is NSSecureTextField || view.subviews.contains(where: contains)
         }
-        return window?.contentView.map(contains) ?? false
+        return legacyViews.contains(where:contains)
     }
+    var qaModernProviderKeySecure:Bool {
+        guard let pane=providersPane,let key=pane.addKeyField else{return false}
+        var credentialFields:[NSTextField]=[]
+        func walk(_ v:NSView) {
+            if let f=v as? NSTextField,f.isEditable,
+               (f.accessibilityIdentifier()=="add-provider-api-key" || (f.accessibilityLabel() ?? "").lowercased().contains("api key")) {
+                credentialFields.append(f)
+            }
+            for child in v.subviews {walk(child)}
+        }
+        walk(pane)
+        return credentialFields.count==1 && credentialFields.first === key && key.cell is NSSecureTextFieldCell
+    }
+    var qaTemplateDisclosureTitle:String { templateToggle.title }
 }
 #endif
 
@@ -1121,6 +1148,8 @@ final class MagicWizardWindowController: NSWindowController {
         win.isReleasedWhenClosed = false
         win.titlebarAppearsTransparent = true
         win.appearance = NSAppearance(named: .darkAqua)
+        win.isOpaque = true
+        win.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1)
         win.isMovableByWindowBackground = true
         win.center()
         super.init(window: win)
@@ -1142,44 +1171,49 @@ final class MagicWizardWindowController: NSWindowController {
 
     private func buildUI() {
         guard let cv = window?.contentView else { return }
-        let bg = NSVisualEffectView(frame: cv.bounds)
+        // Setup instructions must remain readable over any desktop.
+        // Opaque dark native surface, semantic label colors, no blur.
+        let bg = NSView(frame: cv.bounds)
         bg.autoresizingMask = [.width, .height]
-        bg.material = .hudWindow
-        bg.blendingMode = .behindWindow
-        bg.state = .active
         bg.appearance = NSAppearance(named: .darkAqua)
+        bg.wantsLayer = true
+        bg.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1).cgColor
         cv.addSubview(bg)
 
         headerLabel = NSTextField(labelWithString: "Checking SoloDive permissions…")
         headerLabel.frame = NSRect(x: 24, y: 326, width: 472, height: 26)
         headerLabel.font = .systemFont(ofSize: 18, weight: .bold)
-        headerLabel.textColor = .white
+        headerLabel.textColor = .labelColor
         bg.addSubview(headerLabel)
 
-        subtitleLabel = NSTextField(labelWithString: "Accessibility is required for Agent! integration; voice and screen are optional.")
+        subtitleLabel = NSTextField(labelWithString: "Accessibility is required for Agent! integration. Other permissions are optional.")
         subtitleLabel.frame = NSRect(x: 24, y: 302, width: 472, height: 18)
         subtitleLabel.font = .systemFont(ofSize: 12, weight: .regular)
-        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.70)
+        subtitleLabel.textColor = .secondaryLabelColor
         bg.addSubview(subtitleLabel)
 
-        rowsStack = NSStackView(frame: NSRect(x: 24, y: 74, width: 472, height: 214))
+        rowsStack = NSStackView(frame: NSRect(x: 24, y: 74, width: 472, height: 224))
         rowsStack.orientation = .vertical
-        rowsStack.spacing = 10
+        rowsStack.spacing = 6
         rowsStack.alignment = .leading
         bg.addSubview(rowsStack)
 
-        primaryBtn = NSButton(title: "Fix Next Missing Item", target: self, action: #selector(fixNext))
+        primaryBtn = NSButton(title: "Enable Accessibility", target: self, action: #selector(fixNext))
         primaryBtn.bezelStyle = .rounded
-        primaryBtn.frame = NSRect(x: 316, y: 20, width: 180, height: 34)
+        primaryBtn.bezelColor = .controlAccentColor
+        primaryBtn.frame = NSRect(x: 306, y: 20, width: 190, height: 34)
         bg.addSubview(primaryBtn)
 
         let closeBtn = NSButton(title: "Close", target: self, action: #selector(closeWizard))
         closeBtn.bezelStyle = .rounded
-        closeBtn.frame = NSRect(x: 222, y: 20, width: 84, height: 34)
+        closeBtn.frame = NSRect(x: 222, y: 20, width: 76, height: 34)
         bg.addSubview(closeBtn)
 
-        let dragBubble = DraggableAppIconView(frame: NSRect(x: 24, y: 22, width: 184, height: 30), appPath: Bundle.main.bundleURL.path, label: "SoloDive to Settings")
-        bg.addSubview(dragBubble)
+        let help = NSTextField(wrappingLabelWithString: "In System Settings, add SoloDive with + if missing.")
+        help.frame = NSRect(x: 24, y: 16, width: 185, height: 40)
+        help.font = .systemFont(ofSize: 11)
+        help.textColor = .secondaryLabelColor
+        bg.addSubview(help)
     }
 
     private func gatherChecks() -> [CheckRow] {
@@ -1205,13 +1239,11 @@ final class MagicWizardWindowController: NSWindowController {
         return [
             CheckRow(
                 title: "SoloDive Accessibility",
-                detail: axOK ? "Granted to SoloDive" : "Add SoloDive with + if missing, then enable its switch",
+                detail: axOK ? "Granted to SoloDive" : "Open System Settings below, then enable SoloDive’s switch.",
                 ok: axOK,
-                actionTitle: "Enable Accessibility",
+                actionTitle: "",
                 paneURL: SetupClickRoute.accessibilityPane,
-                action: {
-                    // User-click opens the pane via rowAction. No AX system prompt.
-                }
+                action: nil
             ),
             CheckRow(
                 title: "Microphone (optional)",
@@ -1227,7 +1259,7 @@ final class MagicWizardWindowController: NSWindowController {
             ),
             CheckRow(
                 title: "Speech Recognition (optional)",
-                detail: speechOK ? "Authorized — Live transcript ready" : "Allow Speech Recognition for SoloDive",
+                detail: speechOK ? "Authorized — Live transcript ready" : "Needed only for voice transcription",
                 ok: speechOK,
                 actionTitle: speechStatus == .notDetermined ? "Request Speech" : "Open Speech",
                 paneURL: speechStatus == .notDetermined ? nil : "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition",
@@ -1241,7 +1273,7 @@ final class MagicWizardWindowController: NSWindowController {
                 title: "Screen Recording (optional)",
                 detail: screenOK ? "Granted to SoloDive" : "Optional — enable separately if needed",
                 ok: screenOK,
-                actionTitle: "Open Screen Rec",
+                actionTitle: "Open Settings",
                 paneURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
                 action: nil
             ),
@@ -1261,39 +1293,39 @@ final class MagicWizardWindowController: NSWindowController {
         rowsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
         for (idx, item) in checks.enumerated() {
-            let row = NSView(frame: NSRect(x: 0, y: 0, width: 472, height: 34))
+            let row = NSView(frame: NSRect(x: 0, y: 0, width: 472, height: 40))
             row.translatesAutoresizingMaskIntoConstraints = false
             row.widthAnchor.constraint(equalToConstant: 472).isActive = true
-            row.heightAnchor.constraint(equalToConstant: 34).isActive = true
+            row.heightAnchor.constraint(equalToConstant: 40).isActive = true
             row.wantsLayer = true
             row.layer?.cornerRadius = 8
-            row.layer?.backgroundColor = NSColor.white.withAlphaComponent(item.ok ? 0.05 : 0.09).cgColor
+            row.layer?.backgroundColor = NSColor(calibratedWhite: idx == 0 ? 0.23 : 0.18, alpha: 1).cgColor
 
             let badge = NSTextField(labelWithString: item.ok ? "✓" : (idx == 0 ? "⚠" : "○"))
-            badge.frame = NSRect(x: 10, y: 7, width: 20, height: 20)
+            badge.frame = NSRect(x: 10, y: 10, width: 20, height: 20)
             badge.font = .systemFont(ofSize: 14, weight: .bold)
             badge.textColor = item.ok ? NSColor.systemGreen : (idx == 0 ? NSColor.systemOrange : NSColor.secondaryLabelColor)
             row.addSubview(badge)
 
             let title = NSTextField(labelWithString: item.title)
-            title.frame = NSRect(x: 34, y: 15, width: 300, height: 16)
+            title.frame = NSRect(x: 34, y: 20, width: idx == 0 || idx == 4 ? 426 : 300, height: 17)
             title.font = .systemFont(ofSize: 12.5, weight: .semibold)
-            title.textColor = .white
+            title.textColor = .labelColor
             row.addSubview(title)
 
             let detail = NSTextField(labelWithString: item.detail)
-            detail.frame = NSRect(x: 34, y: 2, width: 300, height: 13)
-            detail.font = .systemFont(ofSize: 10.5, weight: .regular)
-            detail.textColor = NSColor.white.withAlphaComponent(0.68)
+            detail.frame = NSRect(x: 34, y: 4, width: idx == 0 || idx == 4 ? 426 : 300, height: 15)
+            detail.font = .systemFont(ofSize: 11, weight: .regular)
+            detail.textColor = .secondaryLabelColor
             detail.lineBreakMode = .byTruncatingTail
             row.addSubview(detail)
 
-            if !item.ok && (item.action != nil || item.paneURL != nil) {
+            if idx != 0 && !item.ok && (item.action != nil || item.paneURL != nil) {
                 let btn = NSButton(title: item.actionTitle, target: self, action: #selector(rowAction(_:)))
                 btn.tag = idx
                 btn.bezelStyle = .rounded
                 btn.controlSize = .small
-                btn.frame = NSRect(x: 340, y: 5, width: 124, height: 24)
+                btn.frame = NSRect(x: 340, y: 8, width: 124, height: 24)
                 row.addSubview(btn)
             }
             rowsStack.addArrangedSubview(row)
@@ -1307,14 +1339,14 @@ final class MagicWizardWindowController: NSWindowController {
             onAllReady?()
         } else {
             headerLabel.stringValue = "Enable Accessibility to continue"
-            headerLabel.textColor = .white
+            headerLabel.textColor = .labelColor
             primaryBtn.title = "Enable Accessibility"
         }
     }
 
     @objc private func rowAction(_ sender: NSButton) {
         let checks = gatherChecks()
-        guard sender.tag >= 0 && sender.tag < checks.count else { return }
+        guard sender.tag > 0 && sender.tag < checks.count else { return }
         let item = checks[sender.tag]
         item.action?()
         if let p = item.paneURL { openSetupPane(p) }

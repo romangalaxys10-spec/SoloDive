@@ -59,6 +59,15 @@ if let wizard = wizardFixture.qaSetupFixtureWizard {
     check("no settings request merely showing wizard", wizard.qaRequestedPanes.isEmpty)
     if let content = wizard.window?.contentView {
         content.layoutSubtreeIfNeeded()
+        func descendants(_ view:NSView)->[NSView] {
+            [view] + view.subviews.flatMap(descendants)
+        }
+        let allViews = descendants(content)
+        let buttons = allViews.compactMap { $0 as? NSButton }
+        check("wizard single Accessibility primary", buttons.filter { $0.title == "Enable Accessibility" }.count == 1)
+        check("wizard no ambiguous drag affordance", !allViews.contains { $0 is DraggableAppIconView })
+        check("wizard optional separate controls", buttons.contains { $0.title == "Open Microphone" } && buttons.contains { $0.title == "Open Speech" })
+        check("wizard opaque native window", wizard.window?.isOpaque == true)
         let frame = wizard.qaPrimaryButton.convert(wizard.qaPrimaryButton.bounds, to:content)
         check("actual button fits setup content", content.bounds.contains(frame) && frame.width >= 160 && frame.height >= 28)
         if let rep = content.bitmapImageRepForCachingDisplay(in:content.bounds) {

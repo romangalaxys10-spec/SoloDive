@@ -9,7 +9,7 @@ The companion tracks changes separately from its external Agent! dependency.
 - Simple provider setup with endpoint, private API key and default model; add models and backups to the chosen provider directly, with fail-closed persistence.
 
 ### Fixed after live preview feedback
-- Rebuilt AI Keys & Options, Memory/History and MCP Manager layouts with scrollable compact native controls, visible lists and state-aware actions.
+- Rebuilt AI Keys & Options, Memory/History and MCP Manager layouts with scrollable compact native controls, visible lists and state-aware actions. Independent visual-review revisions improve disclosure, contrast, explicit save/discard, permission guidance and scroll cues.
 - Settings: clarify main AI, optional ordered backups, add buttons and keys/options; clarify that external requests are optional and each request still requires review.
 - Settings: eliminate the blank space reserved for hidden template fields, keep management actions inside the window rather than overlapping its title, and make the actual window responsive and scrollable.
 - Bubble setup: make the visible Fix Setup action clickable even in the compact nonactivating panel; keep permissions optional where appropriate and let users open the ordinary macOS Accessibility pane explicitly.

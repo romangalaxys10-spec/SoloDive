@@ -18,7 +18,7 @@ final class MCPManagerLayout:NSView {
     init(rows:[Row]) {
         self.rows=rows;super.init(frame:.zero)
         scroll.hasVerticalScroller=true;scroll.hasHorizontalScroller=false
-        scroll.autohidesScrollers=false;scroll.documentView=document
+        scroll.autohidesScrollers=false;scroll.scrollerStyle = .legacy;scroll.documentView=document
         scroll.setAccessibilityLabel("MCP manager controls")
         addSubview(scroll)
         for row in rows {
@@ -52,6 +52,8 @@ final class MCPManagerLayout:NSView {
             case .text(let l):
                 y += label(l,x:margin,width:usable,top:y)+8
             case .field(let l,let v):
+                l.isHidden=v.isHidden
+                if v.isHidden {l.frame = .zero;v.frame = .zero;continue}
                 // Never impose an intrinsic minimum for a long URL, path or menu item.
                 // Keep the full value editable/selectable; visible single-line text can scroll.
                 let side=usable>=590
@@ -95,7 +97,7 @@ final class MCPManagerLayout:NSView {
 /// Native MCP profile editor and explicitly reviewed connection/read-only flow.
 /// Configuration/enable/open never starts a transport. The worker bridge
 /// requires an exact user-confirmed version/endpoint/file fingerprint review.
-final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
+final class MCPManagerWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     private let editor: MCPConfigurationEditor
     private let bridge:MCPManagerBridge
     private let canAuthorizeExecution:()->Bool
@@ -158,6 +160,13 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
     }
     func fixtureContent(select:UUID?) -> MCPManagerLayout {
         let view=build();refresh(select:select);return view
+    }
+    func fixtureSetTransport(local:Bool) {
+        transport.selectItem(at:local ? 1:0);changeTransport()
+    }
+    func fixtureEditEndpoint(_ text:String) {
+        primaryField.stringValue=text
+        controlTextDidChange(Notification(name:NSControl.textDidChangeNotification,object:primaryField))
     }
     #endif
 
@@ -230,6 +239,10 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         let header=title("MCP Servers"); header.font = .systemFont(ofSize:24,weight:.semibold); text(header)
         let intro=title("Configure local stdio or HTTPS servers. Enabling a configuration does not connect, launch or grant a tool permission.")
         text(intro)
+        let scrollCue=title("↓ Scroll for connection & tools")
+        scrollCue.font = .systemFont(ofSize:12,weight:.medium)
+        scrollCue.textColor = .secondaryLabelColor
+        text(scrollCue)
         profiles.target=self; profiles.action=#selector(selectProfile)
         rows.append(fieldRow("Saved profile",profiles))
         actions([configButton("+ New",#selector(newProfile)),configButton("Delete…",#selector(deleteProfile))])
@@ -239,6 +252,7 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         transport.target=self; transport.action=#selector(changeTransport)
         rows.append(fieldRow("Transport",transport))
         primaryField.placeholderString="https://example.org/mcp"
+        primaryField.delegate=self
         scriptField.placeholderString="Optional absolute nonsecret script path"
         rows.append(fieldRow("Exact URL / executable",primaryField))
         rows.append(fieldRow("Script (stdio only)",scriptField))
@@ -346,7 +360,9 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
     @objc private func changeTransport() {
         let remote=transport.indexOfSelectedItem==0
         primaryField.placeholderString=remote ? "https://example.org/mcp":"/absolute/path/to/server"
+        scriptField.isHidden = remote
         scriptField.isEnabled = !remote
+        refreshEndpointTooltip()
         requiresKey.isEnabled = remote
         transportNotice.stringValue=remote ?
             "Exact HTTPS URL only. No redirects, user information, query strings or fragments." :
@@ -357,6 +373,23 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         credentialNotice.stringValue=requires ?
             "Save the credential only after saving the exact HTTPS profile. Keychain values are never read back by this view." :
             "No credential reference for the current transport."
+    }
+
+    private func refreshEndpointTooltip() {
+        // Only expose an already validated, saved endpoint in this local UI.
+        // Never echo arbitrary unsaved text (which could contain a credential).
+        guard let profile=selected else {primaryField.toolTip=nil;return}
+        let saved:String
+        switch profile.endpoint {
+        case .https(let url,_):
+            guard transport.indexOfSelectedItem==0 else {primaryField.toolTip=nil;return};saved=url
+        case .stdio(let executable,_):
+            guard transport.indexOfSelectedItem==1 else {primaryField.toolTip=nil;return};saved=executable
+        }
+        primaryField.toolTip=primaryField.stringValue==saved ? saved:nil
+    }
+    func controlTextDidChange(_ obj:Notification) {
+        if (obj.object as? NSTextField) === primaryField {refreshEndpointTooltip()}
     }
 
     private func requireSelected() throws -> MCPProfile {

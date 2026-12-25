@@ -63,6 +63,8 @@ import AppKit
             root.reflow()
             c("\(name) selected item visible at standard height",controls.items.frame.maxY<root.scroller.contentSize.height)
             let editorScroll=controls.notes.enclosingScrollView!
+            let save=buttons.first{$0.title==(mode == .history ? "Save reviewed note":"Edit as candidate")}!
+            c("\(name) explicit save before editor and visible at standard height",save.frame.maxY<editorScroll.frame.minY && save.frame.maxY<root.scroller.contentSize.height)
             c("\(name) review editor begins within standard viewport",editorScroll.frame.minY<root.scroller.contentSize.height)
             root.frame=NSRect(x:0,y:0,width:420,height:350);root.reflow()
             let opening=buttons.first{$0.title=="Open scope"}!
@@ -87,6 +89,20 @@ import AppKit
             c("\(name) long modal preview exact scrollable",review.hasVerticalScroller && !review.hasHorizontalScroller && reviewText?.string==long && (reviewText?.frame.height ?? 0)>180)
             c("\(name) modal review read-only but selectable",reviewText?.isEditable==false && reviewText?.isSelectable==true && reviewText?.accessibilityLabel()=="Synthetic exact review")
         }
+        let scope=HistoryMemoryScope(project:"fixture",session:"review")!
+        let date=Date(timeIntervalSince1970:1_700_000_000)
+        let a=HistoryRecord(id:UUID(),scope:scope,targetBundleID:nil,startedAt:date,updatedAt:date,status:.completed,title:"Same title",result:"First")
+        let b=HistoryRecord(id:UUID(),scope:scope,targetBundleID:nil,startedAt:date,updatedAt:date,status:.completed,title:"Same title",result:"Second")
+        let rows=[a,b]
+        let names=HistoryMemoryLayout.recordPickerTitles(rows)
+        c("duplicate human history titles remain distinct",names.count==2 && names[0] != names[1] && names.allSatisfy{$0.contains("Same title") && $0.contains("Completed")})
+        c("private record identifiers not displayed",!names.contains(where:{$0.contains(a.id.uuidString.prefix(8)) || $0.contains(b.id.uuidString.prefix(8))}))
+        let menu=NSPopUpButton()
+        menu.addItems(withTitles:names)
+        menu.selectItem(at:1)
+        c("native picker preserves private exact row index",menu.numberOfItems==2 && rows[menu.indexOfSelectedItem].id==b.id)
+        let collision=HistoryMemoryLayout.pickerTitles(["Same","Same","Same · item 1","Other"])
+        c("ordinal never collides with existing human label",Set(collision).count==4 && collision[2]=="Same · item 1")
         let src=(try? String(contentsOfFile:"Sources/Bubble/HistoryMemoryWindow.swift",encoding:.utf8)) ?? ""
         c("actual scope activation stays explicit",src.contains("onSelection(optIn.state == .on ? scope : nil)") && src.contains("guard history.enabled(scope)"))
         c("actual candidate approval preserved",src.contains("review.promote(id:id,report:report,userConfirmed:true)") && src.contains("if a.runModal() == .alertFirstButtonReturn"))

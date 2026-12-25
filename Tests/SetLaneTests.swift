@@ -393,10 +393,12 @@ func runSetLaneTests() -> Int32 {
         }
         wc.qaSettingsLayout()
         let collapsedHeight = wc.qaSettingsBody.frame.height
+        check("settings-disclosure-collapsed",wc.qaTemplateDisclosureTitle.hasPrefix("Show"))
         check("settings-template-hidden", wc.qaSettingsLegacyViews.allSatisfy(\.isHidden) && wc.providersPane?.importButton.isHidden == true)
         geometry("default")
         render("default-light",dark:false); render("default-dark",dark:true)
         wc.qaToggleLegacy()
+        check("settings-disclosure-expanded",wc.qaTemplateDisclosureTitle.hasPrefix("Hide"))
         check("settings-template-expanded", wc.qaSettingsLegacyViews.allSatisfy{!$0.isHidden} && wc.providersPane?.importButton.isHidden == false)
         check("settings-expanded-adds-only-visible-height", wc.qaSettingsBody.frame.height-collapsedHeight > 150 && wc.qaSettingsBody.frame.height-collapsedHeight < 300)
         geometry("expanded")
@@ -449,6 +451,7 @@ func runSetLaneTests() -> Int32 {
         check("settings-cfg-fallback-kept", cfg.fallbackModel == "fixture-alternate-model")
         check("settings-cfg-url-kept", cfg.baseUrl == "https://api.z.ai/api/coding/paas/v4")
         check("settings-no-legacy-secure-field", !wc.qaHasLegacySecureField)
+        check("settings-modern-provider-key-secure",wc.qaModernProviderKeySecure)
         check("settings-no-secret-set", (store.secrets as? MockSecretStore)?.dict.isEmpty == true)
 
         // Second import is a no-op.

@@ -12,6 +12,7 @@ enum HistoryMemoryLayout {
         case text(NSTextField, gap: CGFloat)
         case full(NSView, height: CGFloat, gap: CGFloat)
         case fields([Field])
+        case fieldActions(Field,[NSButton])
         case actions([NSButton])
         case line(NSBox)
     }
@@ -32,6 +33,29 @@ enum HistoryMemoryLayout {
         let l=label(text,size:15,weight:.semibold)
         l.setAccessibilityRole(.staticText)
         return l
+    }
+    /// Keep human labels readable without leaking internal row identifiers.
+    /// The menu remains in the same order as the private record snapshot.
+    /// Duplicate labels receive an ordinal, not a UUID or evidence run ID.
+    static func pickerTitles(_ labels:[String])->[String] {
+        let totals=Dictionary(grouping:labels,by:{$0}).mapValues(\.count)
+        var reserved=Set(labels),seen:[String:Int]=[:]
+        return labels.map { label in
+            guard totals[label,default:0]>1 else{return label}
+            let ordinal=seen[label,default:0]+1;seen[label]=ordinal
+            var title="\(label) · item \(ordinal)"
+            var suffix=2
+            while !reserved.insert(title).inserted {
+                title="\(label) · item \(ordinal) (\(suffix))";suffix+=1
+            }
+            return title
+        }
+    }
+    static func recordPickerTitles(_ records:[HistoryRecord])->[String] {
+        let fmt=DateFormatter();fmt.dateStyle = .short;fmt.timeStyle = .short
+        return pickerTitles(records.map{
+            "\(fmt.string(from:$0.updatedAt)) · \($0.status.rawValue.capitalized) · \($0.title.isEmpty ? "Untitled task" : $0.title)"
+        })
     }
     static func separator()->NSBox {let b=NSBox();b.boxType = .separator;return b}
     static func measured(_ field:NSTextField,width:CGFloat)->CGFloat{
@@ -75,6 +99,8 @@ final class HistoryMemoryDocumentView:NSView {
             case .text(let v,_):addSubview(v)
             case .full(let v,_,_):addSubview(v)
             case .fields(let fields):for f in fields{addSubview(f.label);addSubview(f.control)}
+            case .fieldActions(let field,let actions):
+                addSubview(field.label);addSubview(field.control);for a in actions{addSubview(a)}
             case .actions(let actions):for a in actions{addSubview(a)}
             case .line(let line):addSubview(line)
             }
@@ -92,6 +118,23 @@ final class HistoryMemoryDocumentView:NSView {
             let h=HistoryMemoryLayout.measured(label,width:width)
             label.frame=NSRect(x:x,y:y,width:max(1,width),height:h)
             return h
+        }
+        func buttonSize(_ button:NSButton)->NSSize{
+            let native=button.intrinsicContentSize
+            return NSSize(width:min(usable,max(88,ceil(native.width)+12)),height:max(30,ceil(native.height)+4))
+        }
+        func placeActions(_ actions:[NSButton]){
+            var x=margin,lineHeight:CGFloat=0
+            if !actions.isEmpty{actionRows+=1}
+            for a in actions{
+                let size=buttonSize(a)
+                if x>margin && x+size.width>margin+usable+0.1 {
+                    y += lineHeight+6;x=margin;lineHeight=0;actionRows+=1
+                }
+                a.frame=NSRect(x:x,y:y,width:size.width,height:size.height)
+                x+=size.width+8;lineHeight=max(lineHeight,size.height)
+            }
+            y += lineHeight+6
         }
         for row in rows{
             switch row{
@@ -128,21 +171,30 @@ final class HistoryMemoryDocumentView:NSView {
                     }
                     y += labelHeight+2+28+6;index+=columns
                 }
-            case .actions(let actions):
-                var x=margin
-                var lineHeight:CGFloat=0
-                if !actions.isEmpty{actionRows += 1}
-                for a in actions{
-                    let native=a.intrinsicContentSize
-                    let w=min(usable,max(88,ceil(native.width)+12))
-                    let h=max(30,ceil(native.height)+4)
-                    if x>margin && x+w>margin+usable+0.1{
-                        y += lineHeight+6;x=margin;lineHeight=0;actionRows+=1
+            case .fieldActions(let field,let actions):
+                let sizes=actions.map(buttonSize)
+                let actionWidth=sizes.reduce(CGFloat(0)){$0+$1.width}+CGFloat(actions.count)*8
+                let available=usable-actionWidth
+                let inline=available>=220
+                let fieldWidth=inline ? available : usable
+                let labelHeight=placeLabel(field.label,x:margin,width:fieldWidth,y:y)
+                let controlY=y+labelHeight+2
+                let controlHeight=max(28,sizes.map(\.height).max() ?? 28)
+                field.control.frame=NSRect(x:margin,y:controlY+(controlHeight-28)/2,width:fieldWidth,height:28)
+                if inline {
+                    actionRows+=1
+                    var x=margin+fieldWidth+8
+                    for (a,size) in zip(actions,sizes) {
+                        a.frame=NSRect(x:x,y:controlY+(controlHeight-size.height)/2,width:size.width,height:size.height)
+                        x+=size.width+8
                     }
-                    a.frame=NSRect(x:x,y:y,width:w,height:h)
-                    x += w+8;lineHeight=max(lineHeight,h)
+                    y=controlY+controlHeight+6
+                } else {
+                    y=controlY+controlHeight+6
+                    placeActions(actions)
                 }
-                y += lineHeight+6
+            case .actions(let actions):
+                placeActions(actions)
             case .line(let line):
                 line.frame=NSRect(x:margin,y:y+2,width:usable,height:1);y+=10
             }
@@ -337,7 +389,11 @@ final class HistoryMemoryWindowController: NSWindowController {
             ? "Local records. No automatic replay or raw history import."
             : "Local learning. Approval enables preview only.",
             size:12,color:.secondaryLabelColor),gap:8))
-        layout.append(.text(L.heading("Scope"),gap:5))
+        layout.append(.text(L.heading("Scope"),gap:3))
+        layout.append(.text(L.label(mode == .history
+            ? "Open scope only browses. Collect enables capture; Use scope selects future tasks."
+            : "Open scope to browse existing lessons. Enable local memory to store new corrections.",
+            size:12,color:.secondaryLabelColor),gap:4))
         project.placeholderString="Project identifier";session.placeholderString="Session identifier"
         layout.append(.fields([L.field("Project identifier",control:project),L.field("Session identifier",control:session)]))
         let openScopeButton=button("Open scope",#selector(loadScope),help:"Browse only the exact project and session. This does not enable collection.")
@@ -363,13 +419,19 @@ final class HistoryMemoryWindowController: NSWindowController {
         layout.append(.actions([button("Refresh",#selector(refresh))]))
         items.target=actionTarget;items.action=#selector(chooseRow)
         items.cell?.lineBreakMode = .byTruncatingTail
-        layout.append(.fields([L.field(mode == .history ? "Matching records" : "Matching lessons",control:items,
-            help:"Choose an exact item from this scope. Long item names can be read in the menu.")]))
+        layout.append(.fields([L.field(mode == .history ? "Matching records — choose one" : "Matching lessons — choose one",control:items,
+            help:"Open this picker to browse matching items. Duplicate labels have numbered entries; selection stays bound to the private record.")]))
+        items.setAccessibilityLabel(mode == .history ? "Matching records" : "Matching lessons")
         layout.append(.line(L.separator()))
         layout.append(.text(L.heading(mode == .history ? "Review note" : "Review candidate"),gap:5))
         titleField.placeholderString=mode == .history ? "User-reviewed title (optional)" : "Selected suggested lesson"
         titleField.isEditable=mode == .history
-        layout.append(.fields([L.field(mode == .history ? "Reviewed title (optional)" : "Candidate title",control:titleField)]))
+        let title=L.field(mode == .history ? "Reviewed title (optional)" : "Candidate title",control:titleField)
+        let noteActions = mode == .history
+            ? [button("Save reviewed note",#selector(saveNote),help:"Save edits in the title and note below; no task starts."),
+               button("Copy note",#selector(copyNote),help:"Copy the selected saved note; no task starts.")]
+            : [button("Edit as candidate",#selector(saveNote),help:"Save the edited lesson as a new candidate; not an approval.")]
+        layout.append(.fieldActions(title,noteActions))
         let scroll=NSScrollView()
         notes.isRichText=false;notes.isAutomaticQuoteSubstitutionEnabled=false;notes.isAutomaticTextReplacementEnabled=false
         notes.isVerticallyResizable=true;notes.isHorizontallyResizable=false
@@ -379,15 +441,14 @@ final class HistoryMemoryWindowController: NSWindowController {
         scroll.hasVerticalScroller=true;scroll.hasHorizontalScroller=false;scroll.borderType = .bezelBorder
         scroll.setAccessibilityLabel(mode == .history ? "Reviewed note editor" : "Candidate editor")
         scroll.documentView=notes
-        layout.append(.text(L.label(mode == .history ? "Note (user-reviewed)" : "Lesson text (edits create a candidate)",size:12,weight:.medium,color:.secondaryLabelColor),gap:4))
+        layout.append(.text(L.label(mode == .history ? "Edit note below, then Save reviewed note." : "Edit below, then Edit as candidate to save a new version.",size:12,weight:.medium,color:.secondaryLabelColor),gap:4))
         layout.append(.full(scroll,height:185,gap:10))
         if mode == .history {
-            layout.append(.actions([button("Save reviewed note",#selector(saveNote)),button("Copy note",#selector(copyNote),help:"Copy the selected reviewed note; no task starts.")]))
             layout.append(.text(L.heading("Review-only drafts"),gap:4))
             layout.append(.text(L.label("Copy a draft, then revalidate the target and submit a new task yourself.",size:12,color:.secondaryLabelColor),gap:5))
             layout.append(.actions([button("Continue…",#selector(continueDraft)),button("Redo…",#selector(redoDraft)),button("Suggest learning…",#selector(suggestLearning))]))
         }else{
-            layout.append(.actions([button("Edit as candidate",#selector(saveNote)),button("Evaluate & review…",#selector(evaluateLesson)),button("Preview recall…",#selector(previewRecall))]))
+            layout.append(.actions([button("Evaluate & review…",#selector(evaluateLesson)),button("Preview recall…",#selector(previewRecall))]))
             layout.append(.text(L.label("Evaluation measures synthetic recommendations only. Approval permits local preview, never automatic actions.",size:12,color:.secondaryLabelColor),gap:6))
             layout.append(.actions([button("Reject candidate",#selector(rejectLesson),destructive:true),button("Undo…",#selector(rollbackLesson))]))
         }
@@ -522,8 +583,7 @@ final class HistoryMemoryWindowController: NSWindowController {
         if mode == .history {
             rows = history.records(scope: scope, query: query.stringValue,
                 status: (filter.selectedItem?.title).flatMap(HistoryStatus.init(rawValue:)))
-            let fmt = DateFormatter(); fmt.dateStyle = .short; fmt.timeStyle = .short
-            items.addItems(withTitles: rows.map { "\(fmt.string(from: $0.updatedAt)) · \($0.status.rawValue) · \($0.title.isEmpty ? ($0.targetBundleID ?? "Task") : $0.title) · \($0.id.uuidString.prefix(8))" })
+            items.addItems(withTitles: HistoryMemoryLayout.recordPickerTitles(rows))
             message.stringValue = "\(rows.count) records · " + (history.enabled(scope) ? "capture enabled for this scope; Use scope selects it for future tasks" : "capture off")
         } else {
             let q = query.stringValue
@@ -532,7 +592,9 @@ final class HistoryMemoryWindowController: NSWindowController {
                 (selected == "All" || $0.status.rawValue == selected) &&
                     (q.isEmpty || ($0.title + " " + $0.body).localizedCaseInsensitiveContains(q))
             } ?? []
-            items.addItems(withTitles: lessonRows.map { "\($0.status.rawValue) · v\($0.version) · \($0.title) · \($0.id.prefix(8))" })
+            items.addItems(withTitles: HistoryMemoryLayout.pickerTitles(lessonRows.map {
+                "\($0.status.rawValue.capitalized) · Version \($0.version) · \($0.title.isEmpty ? "Untitled lesson" : $0.title)"
+            }))
             message.stringValue = review == nil ? "No memory store enabled for this scope." :
                 "\(lessonRows.count) lessons · evaluate exact candidate, approve explicitly, preview only."
         }
@@ -549,7 +611,7 @@ final class HistoryMemoryWindowController: NSWindowController {
             notes.string = l.body
             let evidence = review?.proof(id:l.id)
             let score = evidence.map { "Synthetic recommendation accuracy \($0.afterCorrect)/\($0.rows.count); not actual action success." } ?? "No validated review proof."
-            message.stringValue = "Evidence run: \(l.evidenceRunID) · \(l.status.rawValue). " + score
+            message.stringValue = "\(l.status.rawValue.capitalized) · Version \(l.version). " + score
         }
     }
     private func record() throws -> HistoryRecord {

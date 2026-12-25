@@ -700,6 +700,7 @@ func runStatusTests(_ t: RoutingRecorder) {
         t.check("advanced-\(label)-no-overlap",views.enumerated().allSatisfy{i,a in views.dropFirst(i+1).allSatisfy{!a.frame.intersects($0.frame)}})
         t.check("advanced-\(label)-not-visible",wc.window?.isVisible==false)
         t.check("advanced-\(label)-save-visible-footer",wc.qaSaveButton.superview === wc.window?.contentView && wc.qaSaveButton.frame.maxY < wc.qaScroll.frame.minY)
+        t.check("advanced-\(label)-discard-footer",wc.qaDiscardButton.superview === wc.window?.contentView && !wc.qaDiscardButton.frame.intersects(wc.qaSaveButton.frame))
     }
     func render(_ label:String,dark:Bool,edit:Bool=false) {
         guard let win=wc.window,let cv=win.contentView,let dir=ProcessInfo.processInfo.environment["SOLODIVE_QA_DIR"] else{return}
@@ -723,7 +724,7 @@ func runStatusTests(_ t: RoutingRecorder) {
     vstore.upsert(example);vstore.upsert(other)
     vstore.setMain(providerID:example.id,model:"sample-main")
     vstore.setFallbacks([RoutePair(providerID:example.id,model:"sample-backup"),RoutePair(providerID:other.id,model:"sample-other")])
-    wc.refresh();checkGeometry("populated")
+    wc.refresh();wc.window?.setContentSize(NSSize(width:580,height:690));checkGeometry("populated")
     t.check("advanced-real-row-count",wc.tableView.numberOfRows==2 && wc.fallbackTable.numberOfRows==2)
     t.check("advanced-list-height-compact",wc.qaProfileScroll.frame.height<130 && wc.qaBackupScroll.frame.height<130)
     t.check("advanced-key-never-presented",wc.keyField.stringValue.isEmpty)
@@ -731,6 +732,17 @@ func runStatusTests(_ t: RoutingRecorder) {
     wc.tableView.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false)
     t.check("advanced-keyboard-selection-editor",wc.nameField.stringValue=="Another AI")
     wc.tableView.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false)
+    wc.nameField.stringValue="Unsaved name"
+    wc.keyField.stringValue="synthetic-discard"
+    wc.extCheck.state = .on
+    wc.qaChangePermission()
+    t.check("advanced-permission-does-not-save-unsaved-fields",vstore.profile(example.id)?.name=="Example AI" && wc.nameField.stringValue=="Unsaved name" && wc.keyField.stringValue=="synthetic-discard")
+    t.check("advanced-permission-explicit-only",vstore.profile(example.id)?.externalOptIn==true && (vstore.secrets as? MockSecretStore)?.dict.isEmpty==true)
+    wc.qaDiscard()
+    t.check("advanced-discard-restores-editor-not-permission",wc.nameField.stringValue=="Example AI" && wc.keyField.stringValue.isEmpty && vstore.profile(example.id)?.externalOptIn==true)
+    wc.extCheck.state = .off
+    wc.qaChangePermission()
+    t.check("advanced-revoke-immediately",vstore.profile(example.id)?.externalOptIn==false)
     render("populated-light",dark:false);render("populated-dark",dark:true)
     render("populated-edit-light",dark:false,edit:true)
     wc.window?.setContentSize(NSSize(width:380,height:580));checkGeometry("narrow")

@@ -832,6 +832,12 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         addCancelButton = makeQuietButton("Cancel", #selector(addCancelClicked))
         addCancelButton.setAccessibilityLabel("Cancel")
         addFormContainer.addSubview(addCancelButton)
+        addNameField.nextKeyView = addKindPopup
+        addKindPopup.nextKeyView = addEndpointField
+        addEndpointField.nextKeyView = addModelField
+        addModelField.nextKeyView = addKeyField
+        addKeyField.nextKeyView = addConfirmButton
+        addConfirmButton.nextKeyView = addCancelButton
     }
 
     private func buildFallbackSection() {
@@ -1500,6 +1506,11 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
                 width: min(76, max(20, w - addProviderButton.frame.maxX - 4)), height: 24)
             y += 29
         }
+        // While the inline form is open, one visual primary action: Add.
+        // The header toggle remains available as a quiet close affordance.
+        addProviderButton.bezelColor = isAddFormVisible ? nil : .controlAccentColor
+        addProviderButton.title = isAddFormVisible ? "Close" : "+ Provider"
+        addProviderButton.setAccessibilityLabel(isAddFormVisible ? "Close provider editor" : "Add Provider")
         if isAddFormVisible { layoutAddForm(&y, w) }
         fallbackHeaderLabel.frame = NSRect(x: 0, y: y + 2, width: max(24, w - 108), height: 16)
         fallbackHeaderLabel.toolTip = "Optional models in the order SoloDive can try after a temporary error."
@@ -1552,15 +1563,15 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         nameLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addNameField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
         fy += 27
-        modelLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
-        addModelField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
-        fy += 27
         kindLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addKindPopup.frame = NSRect(x: x, y: fy, width: inputW, height: 24)
         fy += 29
         endpointLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addEndpointField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
         fy += 28
+        modelLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
+        addModelField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
+        fy += 27
         keyLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addKeyField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
         fy += 28

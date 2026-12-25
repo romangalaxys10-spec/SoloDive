@@ -40,10 +40,11 @@ private final class LayoutVault:MCPSecretVault {
                     root.frame=NSRect(origin:.zero,size:size);root.reflow();root.layoutSubtreeIfNeeded();root.reflow()
                     let label="\(caseID) \(appearance.rawValue) \(Int(size.width))x\(Int(size.height))"
                     c("\(label) document width matches scroll",abs(root.document.frame.width-root.scroll.contentSize.width)<1)
-                    c("\(label) all controls bounded",controls.allSatisfy{contains(root.document.bounds,$0.frame)})
-                    c("\(label) no overlap",controls.enumerated().allSatisfy{i,v in controls.dropFirst(i+1).allSatisfy{v.frame.intersection($0.frame).isEmpty}})
+                    let visible=controls.filter{!$0.isHidden}
+                    c("\(label) all controls bounded",visible.allSatisfy{contains(root.document.bounds,$0.frame)})
+                    c("\(label) no overlap",visible.enumerated().allSatisfy{i,v in visible.dropFirst(i+1).allSatisfy{v.frame.intersection($0.frame).isEmpty}})
                     c("\(label) native buttons not compressed",buttons.allSatisfy{$0.frame.width+1 >= $0.intrinsicContentSize.width && $0.frame.height+1 >= $0.intrinsicContentSize.height})
-                    c("\(label) scroll exposes full document",root.scroll.hasVerticalScroller && !root.scroll.hasHorizontalScroller && root.document.frame.height>root.scroll.contentSize.height)
+                    c("\(label) scroll exposes full document",root.scroll.hasVerticalScroller && root.scroll.scrollerStyle == .legacy && !root.scroll.autohidesScrollers && !root.scroll.hasHorizontalScroller && root.document.frame.height>root.scroll.contentSize.height)
                     c("\(label) three independent code text scroll areas",controls.compactMap{$0 as? NSScrollView}.count==3 && controls.compactMap{$0 as? NSScrollView}.allSatisfy{($0.documentView as? NSTextView)?.frame.width==max(1,$0.contentSize.width) && $0.hasVerticalScroller && !$0.hasHorizontalScroller})
                     rows.append(root.actionRows)
                     if let path=ProcessInfo.processInfo.environment["SOLODIVE_MCP_RENDER_DIR"],caseID<2,[360,780].contains(Int(size.width)) {
@@ -71,6 +72,20 @@ private final class LayoutVault:MCPSecretVault {
             c("fixture \(caseID) narrow wraps action rows",rows.first!>rows[3])
             let endpoint=controls.compactMap{$0 as? NSTextField}.first{$0.accessibilityLabel()=="Exact URL / executable"}
             c("fixture \(caseID) exact endpoint retained",endpoint?.stringValue==(caseID==0 ? "" : caseID==1 ? longPath:"/opt/layout/fixture/server"))
+            c("fixture \(caseID) explicit scroll cue",controls.compactMap{$0 as? NSTextField}.contains{$0.stringValue=="↓ Scroll for connection & tools"})
+            let script=controls.compactMap{$0 as? NSTextField}.first{$0.accessibilityLabel()=="Script (stdio only)"}!
+            c("fixture \(caseID) script collapsed only HTTPS",script.isHidden==(caseID != 2) && (caseID==2 || script.frame.isEmpty))
+            c("fixture \(caseID) exact saved endpoint tooltip",endpoint?.toolTip==(caseID==0 ? nil : caseID==1 ? longPath:"/opt/layout/fixture/server"))
+            c("fixture \(caseID) full endpoint accessible value",(endpoint?.accessibilityValue() as? String)==endpoint?.stringValue)
+            if caseID != 2 {
+                let before=root.document.frame.height
+                controller.fixtureSetTransport(local:true);root.reflow()
+                c("fixture \(caseID) stdio reveals script and removes stale HTTPS tooltip",!script.isHidden && !script.frame.isEmpty && endpoint?.toolTip==nil && root.document.frame.height>before)
+                controller.fixtureSetTransport(local:false);root.reflow()
+                c("fixture \(caseID) switch back collapses script",script.isHidden && script.frame.isEmpty)
+            }
+            controller.fixtureEditEndpoint("https://fixture.invalid/unsaved")
+            c("fixture \(caseID) unsaved text not echoed in tooltip",endpoint?.toolTip==nil)
             c("fixture \(caseID) no desktop window",controller.window==nil)
         }
         c("no credential access",vault.accesses==0)

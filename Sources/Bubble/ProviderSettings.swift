@@ -49,6 +49,7 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
     private var outerScroll: NSScrollView!
     private var footerLine: NSBox!
     private var saveStatus: NSTextField!
+    private var discardButton:NSButton!
     private var profileScroll: NSScrollView!
     private var fallbackScroll: NSScrollView!
     private var providerHeading: NSTextField!
@@ -68,7 +69,7 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         self.store = store
         self.agentSnap = agentSnap
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 580, height: 690),
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: store.store.profiles.isEmpty ? 420 : 690),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
             defer: true
@@ -224,8 +225,8 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         keyLabel=label("API key (private)");keyField=field("Enter or re-enter a key",ax:"Provider API key",secure:true) as? NSSecureTextField
         statusField=label("API keys stay in macOS Keychain; existing keys are never shown.")
         permissionHeading=label("Optional text-only AI",heading:true)
-        extCheck=NSButton(checkboxWithTitle:"Allow external AI requests",target:self,action:#selector(saveEdit))
-        paidCheck=NSButton(checkboxWithTitle:"Allow paid AI requests",target:self,action:#selector(saveEdit))
+        extCheck=NSButton(checkboxWithTitle:"Allow external AI requests",target:self,action:#selector(permissionChanged))
+        paidCheck=NSButton(checkboxWithTitle:"Allow paid AI requests",target:self,action:#selector(permissionChanged))
         extCheck.setAccessibilityLabel("Allow external text requests for this provider")
         paidCheck.setAccessibilityLabel("Allow paid text requests for this provider")
         body.addSubview(extCheck);body.addSubview(paidCheck)
@@ -235,10 +236,15 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         saveButton.keyEquivalent="\r"
         saveButton.removeFromSuperview()
         root.addSubview(saveButton)
+        saveButton.bezelColor = .controlAccentColor
+        discardButton=button("Discard edits",#selector(discardEdits),ax:"Discard unsaved provider edits")
+        discardButton.removeFromSuperview()
+        discardButton.keyEquivalent="\u{1b}"
+        root.addSubview(discardButton)
         footerLine=NSBox();footerLine.boxType = .separator;root.addSubview(footerLine)
         saveStatus=NSTextField(wrappingLabelWithString:"")
         saveStatus.font = .systemFont(ofSize:11)
-        saveStatus.textColor = .secondaryLabelColor
+        saveStatus.textColor = .labelColor
         root.addSubview(saveStatus)
 
         backupHeading=label("Backup models",heading:true)
@@ -268,8 +274,11 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         let footer:CGFloat=54
         outerScroll.frame=NSRect(x:0,y:footer,width:root.bounds.width,height:max(1,root.bounds.height-footer))
         footerLine.frame=NSRect(x:0,y:footer-1,width:root.bounds.width,height:1)
-        saveButton.frame=NSRect(x:root.bounds.width-200,y:12,width:180,height:30)
-        saveStatus.frame=NSRect(x:20,y:7,width:max(1,root.bounds.width-225),height:40)
+        let narrow=root.bounds.width<500
+        let saveW:CGFloat=narrow ? 150 : 180
+        saveButton.frame=NSRect(x:root.bounds.width-20-saveW,y:12,width:saveW,height:30)
+        discardButton.frame=NSRect(x:saveButton.frame.minX-110,y:12,width:104,height:30)
+        saveStatus.frame=NSRect(x:20,y:7,width:max(1,discardButton.frame.minX-26),height:40)
         let width=outerScroll.contentSize.width
         let pad:CGFloat=20,w=max(1,width-2*pad)
         var y:CGFloat=16
@@ -335,7 +344,7 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         y += 4;text(statusHeading)
         for f in [routeField!,errField!,agentField!,integrationField!,swarmField!]{text(f)}
         group([liveTestButton])
-        body.frame=NSRect(x:0,y:0,width:width,height:y+12)
+        body.frame=NSRect(x:0,y:0,width:width,height:y+4)
         outerScroll.reflectScrolledClipView(outerScroll.contentView)
     }
 
@@ -401,8 +410,9 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         }
         let model = p.defaultModel ?? p.models.first ?? "—"
         consentField.stringValue = [
-            "For text-only only: \(p.name) / \(model).",
+            "Text-only AI: \(p.name) / \(model).",
             "Each request asks you to review the exact text, destination and estimated cost. Permissions here do not approve a request.",
+            "Permission switches save immediately. Discard edits resets only unsaved fields.",
             "Re-enter the key if its connection URL changes.",
         ].joined(separator: "\n")
     }
@@ -444,6 +454,39 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
             store.setEnabled(id, !p.enabled)
         }
         refresh()
+    }
+
+    @objc private func permissionChanged() {
+        guard let id=selectedID,id==editingProfileID,var profile=store.profile(id) else{return}
+        // Persist only the explicitly toggled permissions; do not accidentally
+        // save the user's unsaved rename, model, endpoint, or key edits.
+        profile.externalOptIn = extCheck.state == .on
+        profile.paidOptIn = paidCheck.state == .on
+        store.upsert(profile)
+        if store.lastStoreError != nil {
+            store.load()
+            if let current=store.profile(id) {
+                extCheck.state=current.externalOptIn ? .on : .off
+                paidCheck.state=current.paidOptIn ? .on : .off
+            }
+            saveStatus.stringValue="Permission change was not saved."
+        } else {
+            saveStatus.stringValue="Permission updated. Each request still needs approval."
+        }
+        isRefreshing=true
+        tableView.reloadData()
+        if let row=store.store.profiles.firstIndex(where:{$0.id==id}) {
+            tableView.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
+        }
+        isRefreshing=false
+        updateConsentSummary()
+        layoutForm()
+    }
+    @objc private func discardEdits() {
+        // No store mutation, no credential retrieval. Checkbox permission changes
+        // are already saved by their explicit actions and aren't silently undone.
+        loadSelectedEditor()
+        saveStatus.stringValue="Unsaved edits discarded."
     }
 
     @objc private func saveEdit() {
@@ -546,7 +589,7 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
         keyField.stringValue="" // never display or carry a previous key
         paidCheck.state=p?.paidOptIn==true ? .on : .off
         extCheck.state=p?.externalOptIn==true ? .on : .off
-        for item in [nameField!,endpointField!,modelField!,keyField!,paidCheck!,extCheck!,removeButton!,enableButton!,mainButton!,saveButton!] as [NSControl] {
+        for item in [nameField!,endpointField!,modelField!,keyField!,paidCheck!,extCheck!,removeButton!,enableButton!,mainButton!,saveButton!,discardButton!] as [NSControl] {
             item.isEnabled=p != nil
         }
         enableButton.title=p?.enabled==true ? "Disable" : "Enable"
@@ -563,6 +606,9 @@ final class ProviderSettingsWindowController: NSWindowController, NSWindowDelega
     var qaBackupScroll:NSScrollView { fallbackScroll }
     var qaEditHeading:NSTextField { editHeading }
     var qaSaveButton:NSButton { saveButton }
+    var qaDiscardButton:NSButton { discardButton }
+    func qaDiscard(){discardEdits()}
+    func qaChangePermission(){permissionChanged()}
     func qaLayout(){layoutForm()}
     #endif
 
