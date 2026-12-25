@@ -1176,11 +1176,8 @@ final class MagicWizardWindowController: NSWindowController {
         closeBtn.frame = NSRect(x: 222, y: 20, width: 84, height: 34)
         bg.addSubview(closeBtn)
 
-        let dragBubble = DraggableAppIconView(frame: NSRect(x: 24, y: 22, width: 92, height: 30), appPath: Bundle.main.bundleURL.path, label: "SoloDive")
+        let dragBubble = DraggableAppIconView(frame: NSRect(x: 24, y: 22, width: 184, height: 30), appPath: Bundle.main.bundleURL.path, label: "SoloDive to Settings")
         bg.addSubview(dragBubble)
-
-        let dragAgent = DraggableAppIconView(frame: NSRect(x: 122, y: 22, width: 92, height: 30), appPath: "/Applications/Agent!.app", label: "Agent!")
-        bg.addSubview(dragAgent)
     }
 
     private func gatherChecks() -> [CheckRow] {
@@ -1215,7 +1212,7 @@ final class MagicWizardWindowController: NSWindowController {
                 }
             ),
             CheckRow(
-                title: "Microphone (Voice Control)",
+                title: "Microphone (optional)",
                 detail: micOK ? "Authorized — Live Voice mic ready" : "Allow Microphone for SoloDive",
                 ok: micOK,
                 actionTitle: micStatus == .notDetermined ? "Request Mic" : "Open Microphone",
@@ -1227,8 +1224,8 @@ final class MagicWizardWindowController: NSWindowController {
                 }
             ),
             CheckRow(
-                title: "Speech Recognition",
-                detail: speechOK ? "Authorized — Live transcript ready" : "Allow Speech Recognition for Agent! Bubble",
+                title: "Speech Recognition (optional)",
+                detail: speechOK ? "Authorized — Live transcript ready" : "Allow Speech Recognition for SoloDive",
                 ok: speechOK,
                 actionTitle: speechStatus == .notDetermined ? "Request Speech" : "Open Speech",
                 paneURL: speechStatus == .notDetermined ? nil : "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition",
@@ -1247,7 +1244,7 @@ final class MagicWizardWindowController: NSWindowController {
                 action: nil
             ),
             CheckRow(
-                title: "Companion Apps (Agent! + 2nd Cursor)",
+                title: "Companion apps (optional)",
                 detail: appsOK ? "Agent! and Agent! Cursor running ✓" : "Use Open Agent! separately (may resume saved tasks)",
                 ok: appsOK,
                 actionTitle: "Optional",
@@ -1270,10 +1267,10 @@ final class MagicWizardWindowController: NSWindowController {
             row.layer?.cornerRadius = 8
             row.layer?.backgroundColor = NSColor.white.withAlphaComponent(item.ok ? 0.05 : 0.09).cgColor
 
-            let badge = NSTextField(labelWithString: item.ok ? "✓" : "⚠")
+            let badge = NSTextField(labelWithString: item.ok ? "✓" : (idx == 0 ? "⚠" : "○"))
             badge.frame = NSRect(x: 10, y: 7, width: 20, height: 20)
             badge.font = .systemFont(ofSize: 14, weight: .bold)
-            badge.textColor = item.ok ? NSColor.systemGreen : NSColor.systemOrange
+            badge.textColor = item.ok ? NSColor.systemGreen : (idx == 0 ? NSColor.systemOrange : NSColor.secondaryLabelColor)
             row.addSubview(badge)
 
             let title = NSTextField(labelWithString: item.title)
