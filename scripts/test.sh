@@ -24,7 +24,7 @@ run_fixture() {
   mkdir -p "$h" "$t"
   /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     HOME="$h" CFFIXED_USER_HOME="$h" AGENT_TEST_DIR="$h" TMPDIR="$t/" \
-    SOLODIVE_QA_DIR="$SOLODIVE_QA_DIR" SOLODIVE_TEST_ASSETS_DIR="$SOLODIVE_TEST_ASSETS_DIR" \
+    SOLODIVE_MCP_RENDER_DIR="$SOLODIVE_QA_DIR" SOLODIVE_QA_DIR="$SOLODIVE_QA_DIR" SOLODIVE_TEST_ASSETS_DIR="$SOLODIVE_TEST_ASSETS_DIR" \
     "$@"
 }
 # All source-test entrypoints are separately compiled and never invoke production AppDelegate startup.
@@ -59,7 +59,7 @@ for f in "${URLSRC[@]}"; do
   [[ -f "$f" ]] || { echo "missing $f"; exit 2; }
 done
 
-SUITES=(AgentTest SafetyTests AgentContractTests ManualSubmitTests HTTPSAdapterTests RoutingTests MorphTests VisTests ContextStoreTests SetLaneTests URLProtocolFallbackTests RunGateTests UpstreamStopTests DiscordInsertTests ProvidersPaneTests LearningTests HistoryMemoryStoreTests ScopedLearningReviewTests MCPCapabilityTests AuthorizedProviderRunTests CompanionLaunchTests CompetitiveFeaturesTests MCPManagerStoreTests NativeScopedAdapterTests MCPTransportTests LearningCandidateEvalTests LocalContextPickerTests LocalOpenFlowTests WorkflowRecipeStoreTests MCPManagerBridgeTests NativeTeachHostTests RunTimelineTests ExplicitTakeoverTests HistoryMemoryLayoutTests SharedExecutionTests)
+SUITES=(AgentTest SafetyTests AgentContractTests ManualSubmitTests HTTPSAdapterTests RoutingTests MorphTests VisTests ContextStoreTests SetLaneTests URLProtocolFallbackTests RunGateTests UpstreamStopTests DiscordInsertTests ProvidersPaneTests LearningTests HistoryMemoryStoreTests ScopedLearningReviewTests MCPCapabilityTests AuthorizedProviderRunTests CompanionLaunchTests CompetitiveFeaturesTests MCPManagerStoreTests NativeScopedAdapterTests MCPTransportTests LearningCandidateEvalTests LocalContextPickerTests LocalOpenFlowTests WorkflowRecipeStoreTests MCPManagerBridgeTests MCPManagerLayoutTests NativeTeachHostTests RunTimelineTests ExplicitTakeoverTests HistoryMemoryLayoutTests SharedExecutionTests)
 if [[ $# -gt 0 ]]; then SUITES=("$@"); fi
 
 # Optional bounded parallel execution of the *same* isolated suites. Each
@@ -96,7 +96,7 @@ fi
 FAILED=0
 for suite in "${SUITES[@]}"; do
   case "$suite" in
-    AgentTest|SafetyTests|AgentContractTests|ManualSubmitTests|HTTPSAdapterTests|RoutingTests|MorphTests|VisTests|ContextStoreTests|SetLaneTests|URLProtocolFallbackTests|RunGateTests|UpstreamStopTests|DiscordInsertTests|ProvidersPaneTests|LearningTests|HistoryMemoryStoreTests|ScopedLearningReviewTests|MCPCapabilityTests|AuthorizedProviderRunTests|CompanionLaunchTests|CompetitiveFeaturesTests|MCPManagerStoreTests|NativeScopedAdapterTests|MCPTransportTests|LearningCandidateEvalTests|LocalContextPickerTests|LocalOpenFlowTests|WorkflowRecipeStoreTests|MCPManagerBridgeTests|NativeTeachHostTests|RunTimelineTests|ExplicitTakeoverTests|HistoryMemoryLayoutTests|SharedExecutionTests) ;;
+    AgentTest|SafetyTests|AgentContractTests|ManualSubmitTests|HTTPSAdapterTests|RoutingTests|MorphTests|VisTests|ContextStoreTests|SetLaneTests|URLProtocolFallbackTests|RunGateTests|UpstreamStopTests|DiscordInsertTests|ProvidersPaneTests|LearningTests|HistoryMemoryStoreTests|ScopedLearningReviewTests|MCPCapabilityTests|AuthorizedProviderRunTests|CompanionLaunchTests|CompetitiveFeaturesTests|MCPManagerStoreTests|NativeScopedAdapterTests|MCPTransportTests|LearningCandidateEvalTests|LocalContextPickerTests|LocalOpenFlowTests|WorkflowRecipeStoreTests|MCPManagerBridgeTests|MCPManagerLayoutTests|NativeTeachHostTests|RunTimelineTests|ExplicitTakeoverTests|HistoryMemoryLayoutTests|SharedExecutionTests) ;;
     *) echo "Unknown suite $suite"; exit 2;;
   esac
   # A missing Tests/<suite>.swift is a hard failure, never a silent skip.
@@ -243,8 +243,8 @@ for suite in "${SUITES[@]}"; do
     continue
   fi
 
-  if [[ "$suite" == MCPManagerBridgeTests ]]; then
-    if ! xcrun swiftc -O -D AGENT_TEST Sources/Bubble/MCPCapability.swift Sources/Bubble/MCPProtocolSession.swift Sources/Bubble/MCPTransportAdapter.swift Sources/Bubble/MCPManagerStore.swift Sources/SharedExecutionGate.swift Sources/Bubble/MCPManagerBridge.swift Sources/Bubble/MCPManagerWindow.swift Tests/MCPManagerBridgeTests.swift -o "$work/test" >"$work/compile.log" 2>&1; then
+  if [[ "$suite" == MCPManagerBridgeTests || "$suite" == MCPManagerLayoutTests ]]; then
+    if ! xcrun swiftc -O -D AGENT_TEST Sources/Bubble/MCPCapability.swift Sources/Bubble/MCPProtocolSession.swift Sources/Bubble/MCPTransportAdapter.swift Sources/Bubble/MCPManagerStore.swift Sources/SharedExecutionGate.swift Sources/Bubble/MCPManagerBridge.swift Sources/Bubble/MCPManagerWindow.swift "Tests/$suite.swift" -o "$work/test" >"$work/compile.log" 2>&1; then
       echo "$suite: compile FAIL"; tail -12 "$work/compile.log"; FAILED=1; continue
     fi
     if ! run_fixture "$work/test" >"$work/run.log" 2>&1; then

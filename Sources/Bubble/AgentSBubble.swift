@@ -1500,6 +1500,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     private var nativeTeachHost: NativeTeachHost?
     private var teachReviewWindow: TeachReviewWindowController?
     private var taskRouteMode: TaskRouteMode = TaskRouteStore.load()
+    private var oneTaskModel = OneTaskModelSlot()
+    private var modelPicker: OneTaskModelPicker?
+
+    private func refreshModelPicker() {
+        guard let modelPicker, taskRouteMode == .textOnly else { return }
+        // load reads provider metadata only; never consult the keychain here.
+        let storeURL = providerStoreForSettings().url
+        let snapshot = (try? Data(contentsOf: storeURL)).flatMap { try? JSONDecoder().decode(ProviderStoreV1.self, from: $0) }
+        modelPicker.reload(store: snapshot, selected: oneTaskModel.pending)
+    }
+
+    private func clearTaskModelOverride() {
+        oneTaskModel.clear()
+        if isIslandExpanded, !isShowingGenUI, !isTodoRolledDown { refreshModelPicker() }
+    }
     private var lastHistoryDecodeOK = true
     private var activeIsSpawnedWeb = false
     private var abandonedTags: Set<String> = []
@@ -1956,6 +1971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// Cancel delayed UI callbacks that must not fire into a stale screen or
     /// after sleep. Idempotent. Safe before buildPanel().
     func wakeCancelStaleDelayedWork() {
+        clearTaskModelOverride()
         // Display/sleep invalidation also expires all prior target permits.
         conversation = nil
         activeConversationOrigin = nil
@@ -2165,6 +2181,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         visualButton.toolTip = "Visual Mode: ON = visible desktop Agent!, OFF = background browser"
         updateVisualButtonUI()
 
+        let picker = OneTaskModelPicker(frame: OneTaskModelLayout.pickerFrame(width: w))
+        picker.isHidden = taskRouteMode != .textOnly
+        picker.refreshOnOpen = { [weak self] in self?.refreshModelPicker() }
+        picker.onChoice = { [weak self] choice in
+            guard let self else { return }
+            guard self.taskRouteMode == .textOnly, self.isIslandExpanded,
+                  !self.isShowingGenUI, !self.isTodoRolledDown, !self.agentHeld,
+                  !self.explicitTakeover.pausedByUser, self.runGate.canSubmit() else {
+                self.refreshModelPicker()
+                return
+            }
+            self.oneTaskModel.pending = choice
+            self.refreshModelPicker()
+        }
+        modelPicker = picker
+        visualButton.isHidden = taskRouteMode == .textOnly
+        if taskRouteMode == .textOnly { input.frame = OneTaskModelLayout.inputFrame(width: w) }
+
         gearButton = NSButton(frame: NSRect(x: w - 42, y: 13, width: 30, height: 30))
         gearButton.bezelStyle = .rounded
         gearButton.isBordered = false
@@ -2182,7 +2216,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         visual.addSubview(islandLabel)
         visual.addSubview(input)
         visual.addSubview(visualButton)
+        visual.addSubview(picker)
         visual.addSubview(gearButton)
+        refreshModelPicker()
 
         genContainer = NSView(frame: NSRect(x: 16, y: 10, width: genExpandedSize.width - 32, height: 120))
         genContainer.alphaValue = 0.0
@@ -2353,6 +2389,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             waveView.animator().frame = NSRect(x: 2, y: 2, width: 24, height: 24)
             input.animator().alphaValue = 0.0
             visualButton.animator().alphaValue = 0.0
+            modelPicker?.isHidden = true
+            modelPicker?.alphaValue = 0.0
             gearButton.animator().alphaValue = 0.0
             leftWingLabel.animator().alphaValue = 0.0
             islandLabel.alignment = .left
@@ -2397,6 +2435,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         }
 
         let rowY: CGFloat = 10
+        let isText = taskRouteMode == .textOnly
+        visualButton.isHidden = isText
+        modelPicker?.isHidden = !isText
+        modelPicker?.frame = OneTaskModelLayout.pickerFrame(width: targetW, rowY: rowY)
+        modelPicker?.isEnabled = !agentHeld && !explicitTakeover.pausedByUser && runGate.canSubmit()
+        refreshModelPicker()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.40
             ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 1.05, 0.30, 1.0)
@@ -2404,10 +2448,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             orbButton.animator().frame = NSRect(x: 12, y: rowY, width: 38, height: 38)
             orbButton.layer?.cornerRadius = 19
             waveView.animator().frame = NSRect(x: 4, y: 4, width: 30, height: 30)
-            input.animator().frame = NSRect(x: 60, y: rowY + 5, width: targetW - 176, height: 28)
+            input.animator().frame = isText
+                ? OneTaskModelLayout.inputFrame(width: targetW, rowY: rowY)
+                : NSRect(x: 60, y: rowY + 5, width: targetW - 176, height: 28)
             input.animator().alphaValue = 1.0
             visualButton.animator().frame = NSRect(x: targetW - 110, y: rowY + 6, width: 60, height: 26)
-            visualButton.animator().alphaValue = 1.0
+            visualButton.animator().alphaValue = isText ? 0.0 : 1.0
+            modelPicker?.animator().alphaValue = isText ? 1.0 : 0.0
             gearButton.animator().frame = NSRect(x: targetW - 44, y: rowY + 4, width: 30, height: 30)
             gearButton.animator().alphaValue = 1.0
             leftWingLabel.animator().alphaValue = 0.0
@@ -2437,6 +2484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     private func abandonActiveRun(reason: String, preservingHistoryTag: String? = nil) {
+        clearTaskModelOverride()
         activeTaskProjectPin = nil
         discordDraftOrigin = nil
         discordOriginRunID = nil
@@ -3245,6 +3293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @objc private func genRunAgainFresh() {
+        clearTaskModelOverride()
         let original = currentFreshRequest
         dismissCallout()
         conversation = nil
@@ -3445,6 +3494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             waveView.animator().frame = NSRect(x: 2, y: 2, width: 20, height: 20)
             input.animator().alphaValue = 0.0
             visualButton.animator().alphaValue = 0.0
+            modelPicker?.isHidden = true
+            modelPicker?.alphaValue = 0.0
             gearButton.animator().alphaValue = 0.0
             if m.hasNotch {
                 leftWingLabel.animator().frame = NSRect(x: 36, y: labelY, width: wingW - 38, height: 18)
@@ -3901,7 +3952,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         TaskRouteStore.save(taskRouteMode)
         RouteWire.optInSave(taskRouteMode == .textOnly)
         textOnlyItem.state = taskRouteMode == .textOnly ? .on : .off
-        if input != nil { updateReadinessGateUI() }
+        if input != nil {
+            updateReadinessGateUI()
+            if isIslandExpanded, !isShowingGenUI, !isTodoRolledDown {
+                expandIsland(focusInput: false)
+            }
+        }
         agentEventLog("TASKROUTE mode=\(taskRouteMode.rawValue)")
     }
 
@@ -3974,6 +4030,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     @MainActor private func prepareNewTaskFromTimeline() {
+        clearTaskModelOverride()
         // No replay, no history import, no implicit context or dispatch. The
         // user must review/type and explicitly submit a fresh request.
         guard !agentHeld, !explicitTakeover.pausedByUser, !isFixtureBuild, runGate.canSubmit(), input != nil else { return }
@@ -4002,6 +4059,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     private func invalidateConversationScopeState() {
+        clearTaskModelOverride()
         scopedRecentPrompts.removeAll()
         historyIndex = -1
         conversation = nil
@@ -4768,6 +4826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     }
 
     private func handleExplicitStop(_ raw: String) {
+        clearTaskModelOverride()
         rearmAfterTTS = false
         input.stringValue = ""
         stopListening()
@@ -5186,6 +5245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
 
     @objc private func takeOverTask() {
         guard Thread.isMainThread, !isFixtureBuild else { return }
+        clearTaskModelOverride()
         invalidateTeachPresentation("Taken over — teach cleared.")
         MainActor.assumeIsolated { localContextWindow?.close() }
         rearmAfterTTS = false
@@ -5748,6 +5808,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         } else {
             prepared = nil
         }
+        let selectedTaskModel = taskRouteMode == .textOnly ? oneTaskModel.take() : nil
         let submittedLiteral = originalRequestOverride ?? text
         lastTaskPrompt = submittedLiteral
         if taskRouteMode != .textOnly,
@@ -5806,7 +5867,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
             runGate.markExecuting(runTag: identity.tag)
             guard let envelope = consumeFollowContext(request: text, route: .textOnly, gen: gen) else { return }
             pendingFollowEnvelope = envelope.isEmpty ? nil : envelope
-            runTextOnly(text: text, gen: gen)
+            runTextOnly(text: text, gen: gen, selectedModel: selectedTaskModel)
             return
         }
 
@@ -5906,7 +5967,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
     /// (reducePresentation .startRun). Completion funnels through the existing
     /// showGenUICard / reducePresentation .terminal. No Agent! launch, no AX,
     /// no fake progress bars. Duplicate resultID and stale/cancelled runs never present.
-    private func runTextOnly(text: String, gen: Int) {
+    private func runTextOnly(text: String, gen: Int, selectedModel: OneTaskModelChoice?) {
         let runID = activeRunID
         guard !runID.isEmpty, activeIdentity != nil else {
             agentEventLog("TEXTONLY no-identity")
@@ -5932,7 +5993,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, A
         // Per-task exact destinations, model order, text and budget consent.
         // The selection toggle is NOT authorization and never yields fake OK.
         let providerStore = providerStoreForSettings()
-        let scoped = providerStore.load() ? ProviderRunDraft.prepare(providerStore.store) : nil
+        let loaded = providerStore.load()
+        let scoped: ProviderRunDraft?
+        if let selectedModel {
+            guard loaded, let exact = selectedModel.validated(in: providerStore.store) else {
+                deliveryBlocked("Selected model changed or is no longer permitted — choose again; nothing sent", gen: gen)
+                return
+            }
+            scoped = exact
+        } else {
+            scoped = loaded ? ProviderRunDraft.prepare(providerStore.store) : nil
+        }
         let localDraft = localContextSlot.take()
         var contextPreview: ContextProviderPreview?
         var candidatePrompt = basePrompt

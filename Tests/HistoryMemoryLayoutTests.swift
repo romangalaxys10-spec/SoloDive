@@ -56,6 +56,28 @@ import AppKit
             }
             c("\(name) narrow action flow wraps more than wide",flows.first!>flows.last!)
             c("\(name) user-selected long title complete",controls.titleField.stringValue==String(repeating:"Long candidate title ",count:12))
+            // At standard initial window size discoverability is bounded:
+            // selected item picker visible and editor begins above the fold.
+            root.frame=NSRect(x:0,y:0,width:680,height:650)
+            controls.message.stringValue="2 synthetic records"
+            root.reflow()
+            c("\(name) selected item visible at standard height",controls.items.frame.maxY<root.scroller.contentSize.height)
+            let editorScroll=controls.notes.enclosingScrollView!
+            c("\(name) review editor begins within standard viewport",editorScroll.frame.minY<root.scroller.contentSize.height)
+            root.frame=NSRect(x:0,y:0,width:420,height:350);root.reflow()
+            let opening=buttons.first{$0.title=="Open scope"}!
+            c("\(name) open scope fully reachable at narrow size",opening.frame.maxY<=root.scroller.contentSize.height)
+            controls.items.removeAllItems();controls.notes.string=""
+            HistoryMemoryWindowController.presentAvailability(root:root,controls:controls,mode:mode,validScope:false,hasRows:false,captureEnabled:false,memoryEnabled:false)
+            c("\(name) empty state prompt",controls.items.titleOfSelectedItem=="Open a project and session first")
+            c("\(name) empty controls disabled",!controls.notes.isEditable && !controls.query.isEnabled && !controls.items.isEnabled && opening.isEnabled)
+            c("\(name) empty editor compact",editorScroll.frame.height<=86)
+            c("\(name) empty destructive controls unavailable",buttons.filter(\.hasDestructiveAction).allSatisfy{!$0.isEnabled})
+            controls.items.removeAllItems();controls.items.addItem(withTitle:"Synthetic item")
+            controls.notes.string=long
+            HistoryMemoryWindowController.presentAvailability(root:root,controls:controls,mode:mode,validScope:true,hasRows:true,captureEnabled:true,memoryEnabled:true)
+            c("\(name) populated actions enabled",controls.notes.isEditable && controls.items.isEnabled && controls.query.isEnabled)
+            controls.message.stringValue=long;root.reflow()
             let before=root.status.frame.height
             controls.message.stringValue="No automatic actions. Status ready."
             root.reflow()

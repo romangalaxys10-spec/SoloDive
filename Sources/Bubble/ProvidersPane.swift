@@ -8,14 +8,15 @@ import Security
 // SettingsWindowController. Plain-language labels. No routing jargon
 // ("RoutePair", "ordered fallback chain") in user-visible copy.
 //
-// This is NOT a second settings window. Custom HTTPS, Keychain keys, consent,
-// budgets, paid/external opt-in, disable and full edit stay in the existing
+// This is NOT a second settings window. Add Provider captures its new key in
+// a secure field, bound to the reviewed HTTPS endpoint by ProviderStore.
+// Consent, budgets, paid/external opt-in, disable and full edit stay in the existing
 // ProviderSettingsWindowController, opened by the quiet "Advanced…" button
 // through the injected onOpenProviders callback.
 //
 // Safety posture (do not weaken):
-// - Never reads a real key value. Only `ProviderStore.hasKey` if needed.
-//   This beginner pane never writes a key and has no key field.
+// - New API keys are write-only from the secure field. Existing readiness
+//   checks use ProviderStore; no existing key is displayed or copied.
 // - Never writes a key during legacy import. `apiKey` is not placed on the
 //   snapshot handed to ProviderMigrator.
 // - Legacy import is additive and idempotent (`legacyMigrated`). It does not
@@ -573,6 +574,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     private(set) var addModelField: NSTextField!
     private(set) var addKindPopup: NSPopUpButton!
     private(set) var addEndpointField: NSTextField!
+    private(set) var addKeyField: NSSecureTextField!
     private(set) var addConfirmButton: NSButton!
     private(set) var addCancelButton: NSButton!
     private(set) var addHintField: NSTextField!
@@ -611,6 +613,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     private var enabledIDs: [String] = []
     private var primaryPairs: [RoutePair] = []
     private var addingModelOnly = false
+    private var lastAddedProviderID: String?
     private(set) var fallbackErrorField: NSTextField!
     private var fallbackRows: [ProvidersFallbackRowView] = []
     private(set) var lastAddError: String?
@@ -623,7 +626,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     static let statusPlainWords =
         "Backups are tried in order only after a temporary error. Text-only asks before sending; Agent! control is separate."
     static let emptyFallbackText = "Optional — add a backup if you want another model to try."
-    static let apiKeyHint = "An API key connects your provider account. Add it privately in Keys & options."
+    static let apiKeyHint = "API key is stored in Keychain. Remote provider without a key is saved disabled. No requests are sent."
 
     init(
         frame: NSRect,
@@ -705,7 +708,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         addProviderButton.bezelColor = .controlAccentColor
         addProviderButton.setAccessibilityLabel("Add Provider")
         addProviderButton.setAccessibilityIdentifier("add-provider")
-        addProviderButton.toolTip = "Add an AI service such as Z.ai. Set its API key in Keys & options."
+        addProviderButton.toolTip = "Add an AI service with its endpoint, API key and default model."
         documentView.addSubview(addProviderButton)
         addModelButton = makeQuietButton("+ Model", #selector(addModelClicked))
         addModelButton.setAccessibilityLabel("Add Model to Existing Provider")
@@ -773,13 +776,13 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         addNameField.setAccessibilityLabel("Provider name")
         addFormContainer.addSubview(addNameField)
 
-        let modelLabel = makeLabel("Model", 11)
+        let modelLabel = makeLabel("Default model", 11)
         addFormContainer.addSubview(modelLabel)
         modelLabelInForm = modelLabel
         addModelField = NSTextField()
-        addModelField.placeholderString = "model, optional additional model"
+        addModelField.placeholderString = "e.g. glm-5.3-flash"
         addModelField.font = .systemFont(ofSize: 12)
-        addModelField.setAccessibilityLabel("Model")
+        addModelField.setAccessibilityLabel("Default model")
         addFormContainer.addSubview(addModelField)
 
         let kindLabel = makeLabel("Service", 11)
@@ -794,12 +797,25 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         addKindPopup.setAccessibilityLabel("AI service type")
         addFormContainer.addSubview(addKindPopup)
 
+        endpointLabelInForm = makeLabel("Endpoint", 11)
+        addFormContainer.addSubview(endpointLabelInForm)
         addEndpointField = NSTextField()
         addEndpointField.placeholderString = "https://your-endpoint/v1"
         addEndpointField.font = .systemFont(ofSize: 12)
-        addEndpointField.setAccessibilityLabel("Custom endpoint")
-        addEndpointField.isHidden = true
+        addEndpointField.setAccessibilityLabel("Provider endpoint")
+        addEndpointField.toolTip = "Built-in endpoints are fixed. Choose Custom to enter your own HTTPS endpoint."
+        addEndpointField.isEditable = false
+        addEndpointField.stringValue = ProviderKind.zai.presetEndpoint
         addFormContainer.addSubview(addEndpointField)
+
+        keyLabelInForm = makeLabel("API key", 11)
+        addFormContainer.addSubview(keyLabelInForm)
+        addKeyField = NSSecureTextField()
+        addKeyField.placeholderString = "Paste API key (optional)"
+        addKeyField.font = .systemFont(ofSize: 12)
+        addKeyField.setAccessibilityLabel("API key, secure input")
+        addKeyField.setAccessibilityIdentifier("add-provider-api-key")
+        addFormContainer.addSubview(addKeyField)
 
         addHintField = NSTextField(wrappingLabelWithString: Self.apiKeyHint)
         addHintField.font = .systemFont(ofSize: 11)
@@ -1025,7 +1041,8 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         name: String,
         model: String,
         kind: ProviderKind,
-        customEndpoint: String
+        customEndpoint: String,
+        apiKey: String = ""
     ) -> ProviderProfile? {
         lastAddError = nil
         var models: [String] = []
@@ -1051,11 +1068,37 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
             lastAddError = "Use a shorter provider name without control characters."
             refresh(); return nil
         }
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let metadata = [finalName, endpoint] + models
+        guard !metadata.contains(where: ContextStore.containsCredentialLike),
+              key.isEmpty || !metadata.contains(where: { $0.contains(key) }) else {
+            lastAddError = "Put credentials only in the secure API key field."
+            refresh(); return nil
+        }
+        guard endpoint.utf8.count <= 4096, !endpoint.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              kind == .ollama || EndpointPolicy.parse(endpoint) != nil else {
+            lastAddError = "Enter a valid HTTPS endpoint without credentials, query, or fragment."
+            refresh(); return nil
+        }
+        guard key.isEmpty || (key.utf8.count <= 8192 &&
+              !key.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
+              EndpointPolicy.parse(endpoint) != nil) else {
+            lastAddError = "A key requires a valid HTTPS endpoint. Check the key format."
+            refresh(); return nil
+        }
+        // Snapshot the persisted state before any mutation. A corrupt file is
+        // never overwritten. New UUID owns only its own two Keychain accounts.
+        _ = store.load()
+        guard !store.corrupt, store.lastStoreError == nil || store.lastStoreError == "missing" else {
+            lastAddError = "Provider settings could not be read. Nothing was added."
+            refresh(); return nil
+        }
+        let previous = store.store
         let id = ProvidersPaneModel.newProviderID()
-        let profile = ProviderProfile(
+        var profile = ProviderProfile(
             id: id,
             name: finalName,
-            enabled: true,
+            enabled: !kind.needsKey || !key.isEmpty,
             endpoint: endpoint,
             models: models,
             defaultModel: trimmedModel,
@@ -1067,11 +1110,54 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
             lastFallbackReason: nil,
             activeRoute: nil
         )
-        store.upsert(profile)
-        if store.store.mainProviderID == nil {
-            store.setMain(providerID: id, model: trimmedModel)
+        func failAdd(_ message: String) -> ProviderProfile? {
+            // Never remove another provider or its credentials. A partially
+            // staged key is unusable without its exact binding.
+            if !key.isEmpty {
+                store.secrets.delete(account: ProviderStore.endpointBindingAccount(id))
+                store.secrets.delete(account: store.keyAccount(id))
+            }
+            _ = store.load()
+            if store.profile(id) != nil {
+                // A persisted staging profile was disabled, so even failed
+                // rollback leaves no usable enabled route.
+                store.store = previous
+                _ = store.save()
+            } else { store.store = previous }
+            lastAddError = message
+            refresh()
+            return nil
         }
+        if !key.isEmpty {
+            // Existing setKey binds to profile.endpoint and saves metadata.
+            // Stage DISABLED first; no route can use a partial transaction.
+            var staged = profile
+            staged.enabled = false
+            store.store.profiles.append(staged)
+            guard store.setKey(key, for:id), store.lastStoreError == nil,
+                  store.load(), let saved = store.profile(id),
+                  !saved.enabled, !saved.needsKey, saved.endpoint == endpoint,
+                  store.secrets.get(account:ProviderStore.endpointBindingAccount(id)) == endpoint else {
+                return failAdd("API key could not be saved securely. Provider was not enabled.")
+            }
+            profile.needsKey = false
+        }
+        // One final metadata write includes profile + first explicit default.
+        if let idx = store.store.profiles.firstIndex(where: { $0.id == id }) {
+            store.store.profiles[idx] = profile
+        } else { store.store.profiles.append(profile) }
+        if profile.enabled && store.store.mainProviderID == nil {
+            store.store.mainProviderID = id
+            store.store.mainModel = trimmedModel
+        }
+        guard store.save(), store.load(), store.profile(id) == profile else {
+            return failAdd("Could not save provider settings. Provider was not added.")
+        }
+        lastAddedProviderID = id
         hideAddForm()
+        if !profile.enabled {
+            lastAddError = "Saved disabled — add a key and enable in Keys & options."
+        }
         refresh()
         return profile
     }
@@ -1082,13 +1168,13 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     func addFallback(providerID: String, model: String) -> Bool {
         lastAddError = nil
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !m.isEmpty, m.utf8.count <= 256,
+        guard !m.isEmpty, m.utf8.count <= 256, !ContextStore.containsCredentialLike(m),
               !m.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-            lastAddError = "Enter a valid model name (up to 256 bytes)."
+            lastAddError = "Enter a valid model name (not a key)."
             refresh()
             return false
         }
-        guard let p = store.profile(providerID), p.enabled else {
+        guard store.load(), !store.corrupt, let p = store.profile(providerID), p.enabled else {
             lastAddError = "Pick an enabled provider."
             refresh()
             return false
@@ -1109,14 +1195,20 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
             refresh()
             return false
         }
-        if !p.models.contains(m) {
-            var updated = p
-            updated.models.append(m)
-            store.upsert(updated)
+        let previous = store.store
+        if let index = store.store.profiles.firstIndex(where: { $0.id == providerID }),
+           !store.store.profiles[index].models.contains(m) {
+            store.store.profiles[index].models.append(m)
         }
-        var next = store.store.fallbacks
-        next.append(pair)
-        store.setFallbacks(next)
+        store.store.fallbacks.append(pair)
+        // One atomic metadata write: no unlisted backup model from a failed
+        // intermediate save and no success unless the exact pair persisted.
+        guard store.save(), store.load(), store.store.fallbacks.contains(pair),
+              store.profile(providerID)?.models.contains(m) == true else {
+            store.store = previous
+            lastAddError = "Could not save backup model."
+            refresh(); return false
+        }
         hideFallbackForm()
         refresh()
         return true
@@ -1162,9 +1254,9 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     @discardableResult
     func addModel(providerID: String, model: String) -> Bool {
         let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !m.isEmpty, m.utf8.count <= 256,
+        guard !m.isEmpty, m.utf8.count <= 256, !ContextStore.containsCredentialLike(m),
               !m.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              var p = store.profile(providerID), p.enabled else {
+              store.load(), !store.corrupt, var p = store.profile(providerID), p.enabled else {
             lastAddError = "Choose a provider and enter a model name."
             refresh(); return false
         }
@@ -1172,8 +1264,15 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
             lastAddError = "That model already exists."
             refresh(); return false
         }
+        let previous = store.store
         p.models.append(m)
-        store.upsert(p)
+        guard let index = store.store.profiles.firstIndex(where: { $0.id == providerID }) else { return false }
+        store.store.profiles[index] = p
+        guard store.save(), store.load(), store.profile(providerID) == p else {
+            store.store = previous
+            lastAddError = "Could not save model."
+            refresh(); return false
+        }
         hideFallbackForm()
         lastAddError = nil
         refresh()
@@ -1233,13 +1332,18 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
                 addModelField.stringValue = ProviderKind(rawValue: addKindPopup.indexOfSelectedItem)?.presetModel ?? ""
             }
             lastAddError = nil
-        }
+        } else { clearAddKey(); addFormContainer.isHidden = true }
         refresh()
     }
 
     @objc private func kindChanged() {
         guard let k = ProviderKind(rawValue: addKindPopup.indexOfSelectedItem) else { return }
-        addEndpointField.isHidden = k != .custom
+        clearAddKey()
+        let previousPreset = ProviderKind.allCases.map(\.presetEndpoint)
+        if k != .custom || previousPreset.contains(addEndpointField.stringValue) {
+            addEndpointField.stringValue = k.presetEndpoint
+        }
+        addEndpointField.isEditable = k == .custom
         // Prefill only when the field is empty or still holds another preset default.
         let presets = ProviderKind.allCases.map { $0.presetName }
         if addNameField.stringValue.isEmpty || presets.contains(addNameField.stringValue) {
@@ -1253,11 +1357,14 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
 
     @objc private func addConfirmClicked() {
         let kind = ProviderKind(rawValue: addKindPopup.indexOfSelectedItem) ?? .custom
+        let key = addKeyField.stringValue
+        clearAddKey()
         _ = addProvider(
             name: addNameField.stringValue,
             model: addModelField.stringValue,
             kind: kind,
-            customEndpoint: addEndpointField.stringValue
+            customEndpoint: addEndpointField.stringValue,
+            apiKey: key
         )
     }
 
@@ -1267,7 +1374,13 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         refresh()
     }
 
+    private func clearAddKey() {
+        _ = addKeyField?.abortEditing()
+        addKeyField?.stringValue = ""
+    }
+
     private func hideAddForm() {
+        clearAddKey()
         isAddFormVisible = false
         addFormContainer.isHidden = true
         lastAddError = nil
@@ -1290,7 +1403,12 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         if isFallbackFormVisible {
             isAddFormVisible = false
             addFormContainer.isHidden = true
+            clearAddKey()
             rebuildFallbackProviderPopup()
+            if let id = lastAddedProviderID,
+               let item = fallbackProviderPopup.itemArray.first(where: { $0.representedObject as? String == id }) {
+                fallbackProviderPopup.select(item)
+            }
             prefillFallbackModel()
         }
         lastAddError = nil
@@ -1346,7 +1464,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     private func textHeight(_ field: NSTextField, width: CGFloat, minHeight: CGFloat = 14) -> CGFloat {
         let text = field.stringValue as NSString
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = field === statusField ? .byWordWrapping : .byCharWrapping
+        paragraph.lineBreakMode = (field === statusField || field === addHintField) ? .byWordWrapping : .byCharWrapping
         let rect = text.boundingRect(with: CGSize(width: max(24, width - 4), height: 10_000),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: field.font ?? NSFont.systemFont(ofSize: 11), .paragraphStyle: paragraph])
@@ -1355,7 +1473,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
 
     private func layoutWrapped(_ field: NSTextField, y: inout CGFloat, width: CGFloat, gap: CGFloat = 4) {
         field.preferredMaxLayoutWidth = width
-        field.lineBreakMode = field === statusField ? .byWordWrapping : .byCharWrapping
+        field.lineBreakMode = (field === statusField || field === addHintField) ? .byWordWrapping : .byCharWrapping
         let h = textHeight(field, width: width)
         field.frame = NSRect(x: 0, y: y, width: width, height: h)
         y += h + gap
@@ -1429,21 +1547,23 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     private func layoutAddForm(_ y: inout CGFloat, _ w: CGFloat) {
         addFormContainer.isHidden = false
         var fy: CGFloat = 6
-        let x: CGFloat = 52
-        let inputW = max(36, w - x - 4)
-        nameLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 44, height: 14)
+        let x: CGFloat = 91
+        let inputW = max(24, w - x - 4)
+        nameLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addNameField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
         fy += 27
-        modelLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 44, height: 14)
+        modelLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addModelField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
         fy += 27
-        kindLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 44, height: 14)
+        kindLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
         addKindPopup.frame = NSRect(x: x, y: fy, width: inputW, height: 24)
         fy += 29
-        if !addEndpointField.isHidden {
-            addEndpointField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
-            fy += 28
-        }
+        endpointLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
+        addEndpointField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
+        fy += 28
+        keyLabelInForm.frame = NSRect(x: 4, y: fy+3, width: 83, height: 14)
+        addKeyField.frame = NSRect(x: x, y: fy, width: inputW, height: 22)
+        fy += 28
         layoutWrapped(addHintField, y: &fy, width: w)
         addConfirmButton.frame = NSRect(x: 4, y: fy, width: 70, height: 24)
         addCancelButton.frame = NSRect(x: 80, y: fy, width: 70, height: 24)
@@ -1455,6 +1575,8 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     private var nameLabelInForm: NSTextField!
     private var modelLabelInForm: NSTextField!
     private var kindLabelInForm: NSTextField!
+    private var endpointLabelInForm: NSTextField!
+    private var keyLabelInForm: NSTextField!
 
     private func layoutFallbackForm(_ y: inout CGFloat, _ w: CGFloat) {
         fallbackFormContainer.isHidden = false

@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 // All actual HTTP requests from the production routing entry point are caught
 // by this URLProtocol. Never register globally or permit network fallback.
@@ -238,6 +239,127 @@ do {
     ConsentStubProtocol.reset([200,401,200])
     let denied = f.engine(consent: f.consent(compare: true)!).runOnce(prompt: f.prompt)
     check("advisory auth stops further requests", !denied.ok && ConsentStubProtocol.snapshot().count == 2)
+}
+
+let _ = NSApplication.shared
+do {
+    let f = Fixture()
+    let pair = RoutePair(providerID: "beta", model: "b1")
+    let pin = OneTaskModelChoice(pair: pair, store: f.store.store)!
+    check("override exact selected provider model", pin.pinned.routes.map(\.label) == ["beta · b1"]
+        && pin.pinned.oneTaskOverride == pair)
+    check("override outside defaults allowed if configured", OneTaskModelChoice(
+        pair: RoutePair(providerID: "unselected", model: "unused"), store: f.store.store) != nil)
+    check("model not configured denied", OneTaskModelChoice(
+        pair: RoutePair(providerID: "beta", model: "bogus"), store: f.store.store) == nil)
+    check("default primary fallback unchanged", ProviderRunDraft.prepare(f.store.store)?.routes.map(\.model)
+        == ["a1", "a2", "b1"])
+    var slot = OneTaskModelSlot(pending: pin)
+    check("override once", slot.take() == pin && slot.take() == nil)
+    slot.pending = pin; slot.clear()
+    check("explicit clear restores default", slot.pending == nil)
+    check("override cannot enable swarm", ProviderRunConsent(draft: pin.pinned,
+        pricesUSD: [0.25], compare: true, costCapUSD: 1, prompt: f.prompt) == nil)
+    let malformed = ProviderRunDraft(routes: ProviderRunDraft.prepare(f.store.store)!.routes, oneTaskOverride: pair)
+    check("forged override with fallback denied", ProviderRunConsent(draft: malformed,
+        pricesUSD: [1,1,1], compare: false, costCapUSD: 3, prompt: f.prompt) == nil)
+    check("override non-plan needs price", ProviderRunConsent(draft: pin.pinned,
+        pricesUSD: [0], compare: false, costCapUSD: 1, prompt: f.prompt) == nil)
+    let consent = ProviderRunConsent(draft: pin.pinned, pricesUSD: [0.25], compare: false,
+        costCapUSD: 1, prompt: f.prompt)!
+    ConsentStubProtocol.reset([200])
+    let r = f.engine(consent: consent).runOnce(prompt: f.prompt)
+    check("one selected actual request only", r.ok && r.text == "answer-b1"
+        && ConsentStubProtocol.snapshot().map(\.host) == ["beta.invalid"]
+        && ConsentStubProtocol.snapshot().map(\.model) == ["b1"])
+    ConsentStubProtocol.reset([429,200])
+    check("override 429 never silently uses configured fallback", !f.engine(consent: consent).runOnce(prompt: f.prompt).ok
+        && ConsentStubProtocol.snapshot().count == 1)
+    f.store.setEnabled("beta", false)
+    ConsentStubProtocol.reset([200])
+    check("disabled between pick and consent fails closed", pin.validated(in: f.store.store) == nil)
+    check("disabled after consent has zero wire", !f.engine(consent: consent).runOnce(prompt: f.prompt).ok
+        && ConsentStubProtocol.snapshot().isEmpty)
+    f.store.setEnabled("beta", true)
+    var beta = f.store.profile("beta")!
+    beta.models = ["b2"]; f.store.upsert(beta)
+    check("removed model rejects stale selection", pin.validated(in: f.store.store) == nil)
+    beta.models = ["b1"]; beta.externalOptIn = false; f.store.upsert(beta)
+    check("external permission not implied by selection", pin.validated(in: f.store.store) == nil)
+    beta.externalOptIn = true; beta.endpoint = "https://changed.invalid/v1"; f.store.upsert(beta)
+    check("changed exact destination invalidates pin", pin.validated(in: f.store.store) == nil)
+    let alert = ProviderRunConsentUI.makeConfirmation(consent, viewport: NSSize(width: 460, height: 300))
+    check("consent discloses exact one task no fallback", alert.informativeText.contains("no fallbacks")
+        && alert.buttons.first?.keyEquivalent == "\r" && alert.buttons.last?.keyEquivalent == "")
+}
+do {
+    // Actual native picker view, no window and no popup presentation.
+    let f = Fixture()
+    let picker = OneTaskModelPicker(frame: OneTaskModelLayout.pickerFrame(width: 476))
+    let selected = OneTaskModelChoice(pair: RoutePair(providerID: "beta", model: "b1"), store: f.store.store)!
+    picker.reload(store: f.store.store, selected: nil)
+    check("native popup default and entries", picker.titleOfSelectedItem == "Default"
+        && picker.numberOfItems == 5 && picker.window == nil)
+    check("native popup accessibility", picker.accessibilityLabel() == "Model for next text-only task")
+    var selectedFromUI: OneTaskModelChoice?
+    picker.onChoice = { selectedFromUI = $0 }
+    let targetIndex = picker.indexOfItem(withTitle: selected.label)
+    picker.selectItem(at: targetIndex)
+    if let action = picker.action { _ = picker.perform(action, with: picker) }
+    check("native selection exact provider pair", selectedFromUI == selected)
+    picker.reload(store: f.store.store, selected: selected)
+    check("native selected model displayed", picker.titleOfSelectedItem == selected.label)
+    f.store.setEnabled("beta", false)
+    picker.reload(store: f.store.store, selected: selected)
+    check("stale selection explicitly asks reselect", picker.titleOfSelectedItem == "Reselect model"
+        && picker.selectedItem?.isEnabled == false)
+    for w: CGFloat in [476, 500] {
+        let input = OneTaskModelLayout.inputFrame(width: w)
+        let menu = OneTaskModelLayout.pickerFrame(width: w)
+        let gear = NSRect(x: w - 44, y: 14, width: 30, height: 30)
+        let mic = NSRect(x: 12, y: 10, width: 38, height: 38)
+        check("picker no overlap normal/notch \(Int(w))", input.width > 200 && input.maxX < menu.minX
+            && menu.maxX < gear.minX && mic.maxX < input.minX)
+    }
+    // Render the genuine native control in the same view hierarchy, offscreen.
+    picker.reload(store: f.store.store, selected: nil)
+    picker.appearance = NSAppearance(named: .darkAqua)
+    let root = NSView(frame: NSRect(x:0,y:0,width:476,height:58))
+    root.appearance = NSAppearance(named: .darkAqua)
+    root.wantsLayer = true
+    root.layer?.backgroundColor = NSColor(calibratedWhite: 0.12, alpha: 1).cgColor
+    root.layer?.cornerRadius = 20
+    let input = NSTextField(frame: OneTaskModelLayout.inputFrame(width: 476))
+    input.isBordered = false; input.drawsBackground = false
+    input.font = .systemFont(ofSize: 15.5)
+    input.placeholderString = "Ask SoloDive…"
+    let mic = NSButton(frame: NSRect(x:12,y:10,width:38,height:38))
+    mic.image = NSImage(systemSymbolName:"mic", accessibilityDescription:"Mic")
+    let gear = NSButton(frame:NSRect(x:432,y:14,width:30,height:30))
+    gear.image = NSImage(systemSymbolName:"slider.horizontal.3", accessibilityDescription:"Settings")
+    root.addSubview(input); root.addSubview(mic); root.addSubview(gear); root.addSubview(picker)
+    // Never order the test window front or run the application event loop.
+    // An unshown backing surface lets native AppKit controls paint at all.
+    let surface = NSWindow(contentRect: root.bounds, styleMask: [.borderless],
+        backing: .buffered, defer: true)
+    surface.contentView = root
+    root.layoutSubtreeIfNeeded()
+    let rep = root.bitmapImageRepForCachingDisplay(in: root.bounds)
+    if let rep {
+        root.cacheDisplay(in: root.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]),
+           let qa = ProcessInfo.processInfo.environment["SOLODIVE_QA_DIR"] {
+            try? png.write(to: URL(fileURLWithPath:qa).appendingPathComponent("one-task-model-picker.png"))
+            check("native synthetic row offscreen cache", png.count > 100 && !surface.isVisible)
+            f.store.setEnabled("beta", true)
+            picker.reload(store: f.store.store, selected: selected)
+            root.cacheDisplay(in: root.bounds, to: rep)
+            if let selectedPNG = rep.representation(using: .png, properties: [:]) {
+                try? selectedPNG.write(to: URL(fileURLWithPath:qa).appendingPathComponent("one-task-model-selected.png"))
+                check("selected model offscreen cache", selectedPNG != png && !surface.isVisible)
+            } else { check("selected model offscreen cache", false) }
+        } else { check("native synthetic row offscreen cache", false) }
+    } else { check("native synthetic row offscreen cache", false) }
 }
 
 print("PASS=\(pass) FAIL=\(fail)")

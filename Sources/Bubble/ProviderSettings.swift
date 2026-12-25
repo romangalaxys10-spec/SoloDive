@@ -1,5 +1,7 @@
 import AppKit
 
+private final class ProviderSettingsContent: NSView { override var isFlipped: Bool { true } }
+
 /// Provider manager window. Can be instantiated for offscreen render without launching Agent!.
 ///
 /// LANE-WIRE sprint 5 B:
@@ -14,7 +16,7 @@ import AppKit
 /// - Connection test is an explicitly disabled button: "live test disabled".
 /// - Swarm copy: "Optional per-run comparison of explicitly configured models; advisory only."
 /// - Add/Edit/Remove still use the existing ProviderStore commands.
-final class ProviderSettingsWindowController: NSWindowController {
+final class ProviderSettingsWindowController: NSWindowController, NSWindowDelegate {
     var store: ProviderStore
     var agentSnap: AgentRuntimeSnapshot
     private(set) var tableView: NSTableView!
@@ -39,24 +41,43 @@ final class ProviderSettingsWindowController: NSWindowController {
     /// Optional injected runtime. When nil, the window shows the static honest status.
     var runtime: SoloDiveRuntime?
 
-    static let swarmCopy = "Optional per-run comparison of explicitly configured models; advisory only."
-    static let liveTestTitle = "live test disabled"
+    static let swarmCopy = "Optional: compare AI models on a text-only task. Their answers are advisory, not actions."
+    static let liveTestTitle = "Connection not tested"
     static let checkboxNote =
-        "Each text-only task asks for exact destinations, estimated USD limits and confirmation. "
-        + "Revocation marks the route not-ready immediately."
+        "Optional text-only settings. Each request still asks you to review its exact text, destinations and estimated cost before sending. Switching permission off blocks future requests."
+    private var body: ProviderSettingsContent!
+    private var outerScroll: NSScrollView!
+    private var footerLine: NSBox!
+    private var saveStatus: NSTextField!
+    private var profileScroll: NSScrollView!
+    private var fallbackScroll: NSScrollView!
+    private var providerHeading: NSTextField!
+    private var profileEmpty: NSTextField!
+    private var backupHeading: NSTextField!
+    private var backupEmpty: NSTextField!
+    private var editHeading: NSTextField!
+    private var permissionHeading: NSTextField!
+    private var statusHeading: NSTextField!
+    private var nameLabel: NSTextField!, endpointLabel: NSTextField!, modelLabel: NSTextField!, keyLabel: NSTextField!
+    private var addButton: NSButton!, removeButton: NSButton!, enableButton: NSButton!, mainButton: NSButton!, saveButton: NSButton!
+    private var editingProfileID: String?
+    private var isRefreshing = false
+    private var isLayingOut = false
 
     init(store: ProviderStore, agentSnap: AgentRuntimeSnapshot) {
         self.store = store
         self.agentSnap = agentSnap
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 600),
-            styleMask: [.titled, .closable],
+            contentRect: NSRect(x: 0, y: 0, width: 580, height: 690),
+            styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
-            defer: false
+            defer: true
         )
-        win.title = "SoloDive Providers — Built on Agent! Framework"
+        win.title = "AI Keys & Options"
+        win.contentMinSize = NSSize(width: 380, height: 380)
         // Do not center onto the active display as a "show". Offscreen QA never orderFronts.
         super.init(window: win)
+        win.delegate = self
         build()
         refresh()
     }
@@ -132,214 +153,221 @@ final class ProviderSettingsWindowController: NSWindowController {
 
     // MARK: - Build
 
-    private func addLabel(_ t: String, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat) -> NSTextField {
-        let l = NSTextField(labelWithString: t)
-        l.frame = NSRect(x: x, y: y, width: w, height: 16)
-        l.font = .systemFont(ofSize: 11, weight: .medium)
-        window?.contentView?.addSubview(l)
+    private func label(_ text:String, heading:Bool=false) -> NSTextField {
+        let l=NSTextField(wrappingLabelWithString:text)
+        l.font = .systemFont(ofSize:heading ? 16 : 12,weight:heading ? .semibold : .regular)
+        l.textColor = heading ? .labelColor : .secondaryLabelColor
+        l.lineBreakMode = .byWordWrapping
+        body.addSubview(l)
         return l
     }
-
-    private func makeTable(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, idMain: String, idReady: String, mainTitle: String) -> NSTableView {
-        let tv = NSTableView(frame: NSRect(x: x, y: y, width: w, height: h))
-        tv.wantsLayer = true
-        let colMain = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(idMain))
-        colMain.title = mainTitle
-        colMain.width = w - 110
-        colMain.minWidth = 140
-        tv.addTableColumn(colMain)
-        let colReady = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(idReady))
-        colReady.title = "Readiness"
-        colReady.width = 110
-        colReady.minWidth = 90
-        tv.addTableColumn(colReady)
-        tv.rowHeight = 52
-        tv.headerView = nil  // offscreen + no header/row0 overlap; group labels sit above
-        tv.dataSource = self
-        tv.delegate = self
-        tv.target = self
-        tv.action = #selector(rowClicked)
-        tv.sizeLastColumnToFit()
-        let scroll = NSScrollView(frame: tv.frame)
-        scroll.documentView = tv
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        window?.contentView?.addSubview(scroll)
-        return tv
+    private func button(_ title:String,_ action:Selector,ax:String?=nil) -> NSButton {
+        let b=NSButton(title:title,target:self,action:action)
+        b.bezelStyle = .rounded
+        b.setAccessibilityLabel(ax ?? title)
+        body.addSubview(b)
+        return b
     }
-
+    private func field(_ placeholder:String,ax:String,secure:Bool=false) -> NSTextField {
+        let f:NSTextField = secure ? NSSecureTextField() : NSTextField()
+        f.placeholderString=placeholder
+        f.setAccessibilityLabel(ax)
+        body.addSubview(f)
+        return f
+    }
+    private func makeTable(idMain:String) -> (NSTableView, NSScrollView) {
+        // A document view's frame starts at its own origin, never the former
+        // absolute window coordinate. Separate scroller frame from table frame.
+        let tv=NSTableView(frame:NSRect(x:0,y:0,width:400,height:66))
+        let column=NSTableColumn(identifier:NSUserInterfaceItemIdentifier(idMain))
+        column.width=400; column.minWidth=100
+        tv.addTableColumn(column)
+        tv.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        tv.rowHeight=52
+        tv.headerView=nil
+        tv.dataSource=self;tv.delegate=self
+        tv.target=self; tv.action=#selector(rowClicked)
+        tv.allowsEmptySelection=true
+        tv.setAccessibilityLabel(idMain=="profile" ? "AI provider list" : "Backup models in order")
+        let scroll=NSScrollView()
+        scroll.documentView=tv;scroll.hasVerticalScroller=true
+        scroll.autohidesScrollers=true
+        scroll.borderType = .bezelBorder
+        scroll.clipsToBounds=true
+        body.addSubview(scroll)
+        return (tv,scroll)
+    }
     private func build() {
-        guard let cv = window?.contentView else { return }
+        guard let win=window else{return}
+        let root=NSView(frame:win.contentView!.bounds)
+        root.autoresizingMask=[.width,.height]
+        outerScroll=NSScrollView(frame:root.bounds)
+        outerScroll.autoresizingMask=[.width,.height]
+        outerScroll.hasVerticalScroller=true;outerScroll.autohidesScrollers=true
+        outerScroll.drawsBackground=false
+        body=ProviderSettingsContent()
+        outerScroll.documentView=body
+        root.addSubview(outerScroll)
 
-        _ = addLabel("Profiles (enable / edit / remove) — identity is profile id, not row index", 16, 576, 360)
-        tableView = makeTable(
-            x: 16, y: 380, w: 360, h: 190,
-            idMain: "profile", idReady: "ready", mainTitle: "Name / endpoint / models"
-        )
+        providerHeading=label("AI providers",heading:true)
+        (tableView,profileScroll)=makeTable(idMain:"profile")
+        profileEmpty=label("No providers yet. Add an AI service to begin.")
+        addButton=button("+ Provider",#selector(addProfile),ax:"Add provider")
+        removeButton=button("Remove…",#selector(removeProfile),ax:"Remove selected provider")
+        enableButton=button("Enable / disable",#selector(toggleEnable),ax:"Enable or disable selected provider")
+        mainButton=button("Use as main",#selector(setMain),ax:"Use selected provider as main model")
 
-        let addBtn = NSButton(title: "Add", target: self, action: #selector(addProfile))
-        addBtn.frame = NSRect(x: 16, y: 348, width: 64, height: 24)
-        addBtn.setAccessibilityLabel("Add provider profile")
-        cv.addSubview(addBtn)
-        let rmBtn = NSButton(title: "Remove", target: self, action: #selector(removeProfile))
-        rmBtn.frame = NSRect(x: 86, y: 348, width: 80, height: 24)
-        rmBtn.setAccessibilityLabel("Remove selected provider profile")
-        cv.addSubview(rmBtn)
-        let enBtn = NSButton(title: "Toggle Enable", target: self, action: #selector(toggleEnable))
-        enBtn.frame = NSRect(x: 172, y: 348, width: 120, height: 24)
-        enBtn.setAccessibilityLabel("Toggle enable selected provider profile")
-        cv.addSubview(enBtn)
+        editHeading=label("Provider details",heading:true)
+        nameLabel=label("Provider name");nameField=field("e.g. Example AI",ax:"Provider name")
+        endpointLabel=label("Connection URL");endpointField=field("https://…",ax:"Provider endpoint")
+        modelLabel=label("Models (comma-separated)");modelField=field("Model names",ax:"Provider models")
+        keyLabel=label("API key (private)");keyField=field("Enter or re-enter a key",ax:"Provider API key",secure:true) as? NSSecureTextField
+        statusField=label("API keys stay in macOS Keychain; existing keys are never shown.")
+        permissionHeading=label("Optional text-only AI",heading:true)
+        extCheck=NSButton(checkboxWithTitle:"Allow external AI requests",target:self,action:#selector(saveEdit))
+        paidCheck=NSButton(checkboxWithTitle:"Allow paid AI requests",target:self,action:#selector(saveEdit))
+        extCheck.setAccessibilityLabel("Allow external text requests for this provider")
+        paidCheck.setAccessibilityLabel("Allow paid text requests for this provider")
+        body.addSubview(extCheck);body.addSubview(paidCheck)
+        consentField=label(Self.checkboxNote)
+        consentField.setAccessibilityLabel("Text-only approval requirements")
+        saveButton=button("Save provider & key",#selector(saveEdit),ax:"Save provider details and key")
+        saveButton.keyEquivalent="\r"
+        saveButton.removeFromSuperview()
+        root.addSubview(saveButton)
+        footerLine=NSBox();footerLine.boxType = .separator;root.addSubview(footerLine)
+        saveStatus=NSTextField(wrappingLabelWithString:"")
+        saveStatus.font = .systemFont(ofSize:11)
+        saveStatus.textColor = .secondaryLabelColor
+        root.addSubview(saveStatus)
 
-        _ = addLabel("Ordered fallback chain (grouped when adjacent; same or cross provider)", 400, 576, 360)
-        fallbackTable = makeTable(
-            x: 400, y: 380, w: 360, h: 190,
-            idMain: "chain", idReady: "ready", mainTitle: "Order / provider · model"
-        )
+        backupHeading=label("Backup models",heading:true)
+        (fallbackTable,fallbackScroll)=makeTable(idMain:"chain")
+        backupEmpty=label("Optional. Add backup models in the main Settings window.")
+        moveUpButton=button("↑ Move up",#selector(moveFallbackUp),ax:"Move backup model up")
+        moveDownButton=button("↓ Move down",#selector(moveFallbackDown),ax:"Move backup model down")
+        chainField=label("Backup order")
+        chainField.isHidden=true // exact rows already show order
 
-        moveUpButton = NSButton(title: "↑ Move up", target: self, action: #selector(moveFallbackUp))
-        moveUpButton.frame = NSRect(x: 400, y: 348, width: 140, height: 24)
-        moveUpButton.setAccessibilityLabel("Move fallback up")
-        cv.addSubview(moveUpButton)
-        moveDownButton = NSButton(title: "↓ Move down", target: self, action: #selector(moveFallbackDown))
-        moveDownButton.frame = NSRect(x: 546, y: 348, width: 150, height: 24)
-        moveDownButton.setAccessibilityLabel("Move fallback down")
-        cv.addSubview(moveDownButton)
-        let main = NSButton(title: "Set as main", target: self, action: #selector(setMain))
-        main.frame = NSRect(x: 400, y: 320, width: 120, height: 24)
-        main.setAccessibilityLabel("Set selected profile as main")
-        cv.addSubview(main)
-
-        liveTestButton = NSButton(title: Self.liveTestTitle, target: nil, action: nil)
-        liveTestButton.frame = NSRect(x: 530, y: 320, width: 170, height: 24)
-        liveTestButton.isEnabled = false
-        liveTestButton.setAccessibilityLabel(Self.liveTestTitle)
-        cv.addSubview(liveTestButton)
-
-        _ = addLabel("Edit selected (key stored in Keychain, never logged)", 16, 322, 320)
-        nameField = NSTextField(frame: NSRect(x: 16, y: 294, width: 160, height: 22))
-        nameField.placeholderString = "name"
-        nameField.setAccessibilityLabel("Provider name")
-        cv.addSubview(nameField)
-        endpointField = NSTextField(frame: NSRect(x: 182, y: 294, width: 194, height: 22))
-        endpointField.placeholderString = "https://openai-compatible/endpoint"
-        endpointField.setAccessibilityLabel("Provider endpoint")
-        cv.addSubview(endpointField)
-        modelField = NSTextField(frame: NSRect(x: 16, y: 266, width: 160, height: 22))
-        modelField.placeholderString = "model (manual or list, comma sep)"
-        modelField.setAccessibilityLabel("Provider models")
-        cv.addSubview(modelField)
-        keyField = NSSecureTextField(frame: NSRect(x: 182, y: 266, width: 194, height: 22))
-        keyField.placeholderString = "key (re-enter on endpoint change)"
-        keyField.setAccessibilityLabel("Provider key")
-        cv.addSubview(keyField)
-        paidCheck = NSButton(checkboxWithTitle: "Opt in to paid text requests", target: self, action: #selector(saveEdit))
-        paidCheck.frame = NSRect(x: 16, y: 240, width: 180, height: 18)
-        paidCheck.setAccessibilityLabel("Opt in to paid text requests")
-        cv.addSubview(paidCheck)
-        extCheck = NSButton(checkboxWithTitle: "Opt in to external text requests", target: self, action: #selector(saveEdit))
-        extCheck.frame = NSRect(x: 200, y: 240, width: 240, height: 18)
-        extCheck.setAccessibilityLabel("Opt in to external text requests")
-        cv.addSubview(extCheck)
-        let keyBtn = NSButton(title: "Save key + profile", target: self, action: #selector(saveEdit))
-        keyBtn.frame = NSRect(x: 16, y: 214, width: 160, height: 24)
-        keyBtn.setAccessibilityLabel("Save key and profile")
-        cv.addSubview(keyBtn)
-
-        // Checkbox is not consent. Scoped facts live here, not only in the checkboxes.
-        _ = addLabel("Consent scope (checkbox is not consent)", 400, 294, 360)
-        consentField = NSTextField(wrappingLabelWithString: Self.checkboxNote)
-        consentField.frame = NSRect(x: 400, y: 214, width: 360, height: 76)
-        consentField.font = .systemFont(ofSize: 10)
-        consentField.textColor = .secondaryLabelColor
-        consentField.setAccessibilityLabel("Consent scope")
-        cv.addSubview(consentField)
-
-        swarmField = NSTextField(labelWithString: "Swarm: " + Self.swarmCopy)
-        swarmField.frame = NSRect(x: 16, y: 190, width: 744, height: 16)
-        swarmField.font = .systemFont(ofSize: 11)
-        swarmField.setAccessibilityLabel("Swarm")
-        cv.addSubview(swarmField)
-
-        chainField = NSTextField(labelWithString: "chain: —")
-        chainField.frame = NSRect(x: 16, y: 170, width: 744, height: 16)
-        chainField.font = .systemFont(ofSize: 10)
-        chainField.textColor = .secondaryLabelColor
-        chainField.setAccessibilityLabel("Grouped ordered fallback chain")
-        cv.addSubview(chainField)
-
-        _ = addLabel("Active route / last error / fallback reason", 16, 148, 320)
-        routeField = NSTextField(labelWithString: "")
-        routeField.frame = NSRect(x: 16, y: 128, width: 744, height: 16)
-        routeField.font = .systemFont(ofSize: 11)
-        routeField.setAccessibilityLabel("Active route")
-        cv.addSubview(routeField)
-        errField = NSTextField(labelWithString: "")
-        errField.frame = NSRect(x: 16, y: 108, width: 744, height: 16)
-        errField.font = .systemFont(ofSize: 11)
-        errField.textColor = .secondaryLabelColor
-        errField.setAccessibilityLabel("Last error")
-        cv.addSubview(errField)
-
-        agentField = NSTextField(labelWithString: "")
-        agentField.frame = NSRect(x: 16, y: 88, width: 744, height: 16)
-        agentField.font = .systemFont(ofSize: 11)
-        agentField.setAccessibilityLabel("Agent runtime")
-        cv.addSubview(agentField)
-
-        statusField = NSTextField(labelWithString: "Keys in Keychain. Legacy apiKey not migrated. Agent! write blocked.")
-        statusField.frame = NSRect(x: 16, y: 68, width: 744, height: 16)
-        statusField.font = .systemFont(ofSize: 11)
-        statusField.textColor = .secondaryLabelColor
-        statusField.setAccessibilityLabel("Store status")
-        cv.addSubview(statusField)
-
-        integrationField = NSTextField(labelWithString: SoloDiveRuntime.integrationStatusText)
-        integrationField.frame = NSRect(x: 16, y: 48, width: 744, height: 16)
-        integrationField.font = .systemFont(ofSize: 11)
-        integrationField.textColor = .secondaryLabelColor
-        integrationField.setAccessibilityLabel("Integration status")
-        cv.addSubview(integrationField)
-
-        let note = NSTextField(labelWithString: "Text-only menu asks before each run. Provider billing can exceed estimates.")
-        note.frame = NSRect(x: 16, y: 28, width: 744, height: 16)
-        note.font = .systemFont(ofSize: 10)
-        note.textColor = .secondaryLabelColor
-        cv.addSubview(note)
+        statusHeading=label("Connection status",heading:true)
+        routeField=label("");routeField.setAccessibilityLabel("Configured main model")
+        errField=label("");errField.setAccessibilityLabel("Provider attention needed")
+        agentField=label("");agentField.setAccessibilityLabel("Agent control availability")
+        integrationField=label("");integrationField.setAccessibilityLabel("Text-only connection status")
+        swarmField=label(Self.swarmCopy)
+        liveTestButton=NSButton(title:Self.liveTestTitle,target:nil,action:nil)
+        liveTestButton.isEnabled=false;liveTestButton.setAccessibilityLabel(Self.liveTestTitle)
+        body.addSubview(liveTestButton)
+        win.contentView=root
+        layoutForm()
+    }
+    func windowDidResize(_ notification:Notification){layoutForm()}
+    private func layoutForm(){
+        guard !isLayingOut, let root=window?.contentView,body != nil else{return}
+        isLayingOut=true;defer{isLayingOut=false}
+        let footer:CGFloat=54
+        outerScroll.frame=NSRect(x:0,y:footer,width:root.bounds.width,height:max(1,root.bounds.height-footer))
+        footerLine.frame=NSRect(x:0,y:footer-1,width:root.bounds.width,height:1)
+        saveButton.frame=NSRect(x:root.bounds.width-200,y:12,width:180,height:30)
+        saveStatus.frame=NSRect(x:20,y:7,width:max(1,root.bounds.width-225),height:40)
+        let width=outerScroll.contentSize.width
+        let pad:CGFloat=20,w=max(1,width-2*pad)
+        var y:CGFloat=16
+        func place(_ v:NSView,_ h:CGFloat,gap:CGFloat=6) {
+            v.frame=NSRect(x:pad,y:y,width:w,height:h);y += h+gap
+        }
+        func text(_ f:NSTextField,gap:CGFloat=6) {
+            let b=(f.stringValue as NSString).boundingRect(with:CGSize(width:max(1,w-4),height:10_000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:f.font ?? NSFont.systemFont(ofSize:12)])
+            f.preferredMaxLayoutWidth=w
+            place(f,max(19,ceil(b.height)+6),gap:gap)
+        }
+        func group(_ buttons:[NSButton]) {
+            let count=buttons.count
+            if count==0{return}
+            // Two columns on normal windows; at narrow size, a two-column
+            // row remains comfortably readable with the compact labels.
+            let columns = w>=500 && count==4 ? 4 : min(count,2)
+            let bw=(w-CGFloat(columns-1)*8)/CGFloat(columns)
+            for (i,b) in buttons.enumerated(){
+                b.frame=NSRect(x:pad+CGFloat(i%columns)*(bw+8),y:y+CGFloat(i/columns)*32,width:bw,height:28)
+            }
+            y += CGFloat((count+columns-1)/columns)*32+5
+        }
+        func list(_ tv:NSTableView,_ sc:NSScrollView,_ empty:NSTextField,count:Int) {
+            sc.isHidden=count==0;empty.isHidden=count>0
+            if count==0 { text(empty); return }
+            let h=CGFloat(min(count,3))*tv.rowHeight+CGFloat(min(count,3))*tv.intercellSpacing.height+4
+            place(sc,h)
+            let contentW=max(120,sc.contentSize.width)
+            tv.tableColumns.first?.width=contentW-2
+            tv.frame=NSRect(x:0,y:0,width:contentW,height:max(h,CGFloat(count)*(tv.rowHeight+tv.intercellSpacing.height)))
+            tv.noteHeightOfRows(withIndexesChanged:IndexSet(integersIn:0..<count))
+            tv.needsLayout=true
+        }
+        func form(_ l:NSTextField,_ f:NSTextField) {
+            if w>=460 {
+                l.frame=NSRect(x:pad,y:y+4,width:175,height:22)
+                f.frame=NSRect(x:pad+180,y:y,width:w-180,height:26)
+                y+=32
+            } else { text(l,gap:2);place(f,26) }
+        }
+        text(providerHeading)
+        list(tableView,profileScroll,profileEmpty,count:store.store.profiles.count)
+        group([addButton,removeButton,enableButton,mainButton])
+        y += 4;text(backupHeading)
+        list(fallbackTable,fallbackScroll,backupEmpty,count:store.store.fallbacks.count)
+        if !store.store.fallbacks.isEmpty{group([moveUpButton,moveDownButton])}
+        moveUpButton.isHidden=store.store.fallbacks.isEmpty;moveDownButton.isHidden=store.store.fallbacks.isEmpty
+        // Empty state has no placeholder editor or giant disabled table.
+        let editorViews:[NSView]=[editHeading,nameLabel,nameField,endpointLabel,endpointField,modelLabel,modelField,keyLabel,keyField,statusField,permissionHeading,extCheck,paidCheck,consentField]
+        let editorVisible=editingProfileID != nil
+        for v in editorViews { v.isHidden = !editorVisible }
+        if editorVisible {
+            y += 4;text(editHeading)
+            for (l,f) in [(nameLabel!,nameField!),(endpointLabel!,endpointField!),(modelLabel!,modelField!),(keyLabel!,keyField!)]{form(l,f)}
+            text(statusField)
+            y += 4;text(permissionHeading)
+            place(extCheck,22);place(paidCheck,22)
+            text(consentField)
+        } else {
+            saveStatus.stringValue="Add a provider to begin."
+        }
+        y += 4;text(statusHeading)
+        for f in [routeField!,errField!,agentField!,integrationField!,swarmField!]{text(f)}
+        group([liveTestButton])
+        body.frame=NSRect(x:0,y:0,width:width,height:y+12)
+        outerScroll.reflectScrolledClipView(outerScroll.contentView)
     }
 
     // MARK: - Refresh
 
     func refresh() {
-        tableView.reloadData()
-        fallbackTable.reloadData()
-        let enabled = store.store.profiles.filter { $0.enabled }.count
-        routeField.stringValue = "main=\(store.store.mainProviderID ?? "—")/\(store.store.mainModel ?? "—")  fallbacks=\(store.store.fallbacks.count)  enabled=\(enabled)/\(store.store.profiles.count)"
-        var errText = store.store.profiles.compactMap { p -> String? in
-            p.lastError.map { "\($0)" }
-        }.joined(separator: " | ")
-        if errText.isEmpty { errText = "no last error" }
-        if let kc = store.secrets as? KeychainStore {
-            if let st = kc.lastStatus, st != errSecSuccess {
-                if st == errSecItemNotFound {
-                    errText += "  keychain=itemNotFound (missing, not denied)"
-                } else {
-                    errText += "  keychain=osstatus=\(st)"
-                }
-            }
-        }
-        errField.stringValue = errText
-        let snap = AgentRuntimeAdapter.snapshot()
-        agentField.stringValue = "Agent! runtime: \(snap.zAIModel ?? "—")  \(snap.reason)  blocked=\(snap.blocked)"
-        statusField.stringValue = "Keys in Keychain. Legacy apiKey not migrated. Agent! write blocked. v\(store.store.version)"
-        integrationField.stringValue = runtime == nil
-            ? "Configured text providers ask before sending; Agent! control routing unchanged."
-            : SoloDiveRuntime.statusText(for: runtime)
-        swarmField.stringValue = "Swarm: " + Self.swarmCopy
-        chainField.stringValue = "chain: " + ProviderReadiness.groupedChainSummary(store.store.fallbacks, store: store)
-        liveTestButton.title = Self.liveTestTitle
-        liveTestButton.isEnabled = false
+        let prior=editingProfileID
+        isRefreshing=true
+        tableView.reloadData();fallbackTable.reloadData()
+        if let prior,let row=store.store.profiles.firstIndex(where:{$0.id==prior}) {
+            tableView.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false)
+        } else if !store.store.profiles.isEmpty {
+            tableView.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false)
+        } else { tableView.deselectAll(nil) }
+        isRefreshing=false
+        if let id=store.store.mainProviderID,let p=store.profile(id),let model=store.store.mainModel {
+            routeField.stringValue="Main AI: \(p.name) / \(model). \(store.store.fallbacks.count) backup model(s)."
+        } else {routeField.stringValue="No main model selected."}
+        let errors=store.store.profiles.filter{$0.lastError != nil}.count
+        errField.stringValue=errors==0 ? "No saved provider errors." : "\(errors) provider(s) need attention. Review their settings."
+        // Do not read or expose the user's unrelated Agent! model or raw runtime reason.
+        agentField.stringValue=agentSnap.blocked ? "Agent! control is unavailable." : "Agent! control is separate from these AI providers."
+        statusField.stringValue="API keys stay in macOS Keychain. Existing keys are never shown."
+        integrationField.stringValue=runtime == nil
+            ? "Configured text providers ask before sending; connection not tested."
+            : SoloDiveRuntime.statusText(for:runtime)
+        swarmField.stringValue=Self.swarmCopy
+        chainField.stringValue="Backup models: "+ProviderReadiness.groupedChainSummary(store.store.fallbacks,store:store)
+        liveTestButton.title=Self.liveTestTitle;liveTestButton.isEnabled=false
+        loadSelectedEditor()
         updateMoveAccessibility()
-        updateConsentSummary()
+        layoutForm()
     }
 
     // MARK: - Accessible move controls
@@ -373,11 +401,9 @@ final class ProviderSettingsWindowController: NSWindowController {
         }
         let model = p.defaultModel ?? p.models.first ?? "—"
         consentField.stringValue = [
-            "endpoint: \(p.endpoint)",
-            "model: \(model)",
-            "Text-only: each task asks before sending exact text and budget.",
-            "External enabled: \(p.externalOptIn) · Paid enabled: \(p.paidOptIn)",
-            "Re-enter older keys or keys after an endpoint edit.",
+            "For text-only only: \(p.name) / \(model).",
+            "Each request asks you to review the exact text, destination and estimated cost. Permissions here do not approve a request.",
+            "Re-enter the key if its connection URL changes.",
         ].joined(separator: "\n")
     }
 
@@ -399,8 +425,18 @@ final class ProviderSettingsWindowController: NSWindowController {
     }
 
     @objc private func removeProfile() {
-        if let id = selectedID { store.remove(id: id) }
+        guard let id=selectedID,let profile=store.profile(id) else{return}
+        let alert=NSAlert()
+        alert.messageText="Remove \(profile.name)?"
+        alert.informativeText="This removes the provider, its backup models and its saved API key from Keychain."
+        alert.addButton(withTitle:"Cancel")
+        let remove=alert.addButton(withTitle:"Remove Provider")
+        remove.keyEquivalent=""
+        guard alert.runModal() == .alertSecondButtonReturn,
+              selectedID==id,store.profile(id)==profile else{return}
+        store.remove(id:id)
         refresh()
+        saveStatus.stringValue=store.lastStoreError == nil ? "Provider removed." : "Provider removal was not saved. Review settings and key."
     }
 
     @objc private func toggleEnable() {
@@ -426,6 +462,10 @@ final class ProviderSettingsWindowController: NSWindowController {
         p.externalOptIn = extCheck.state == .on
         p.defaultModel = p.models.first
         store.upsert(p)
+        guard store.lastStoreError == nil else {
+            saveStatus.stringValue="Provider settings were not saved."
+            return false
+        }
         let k = keyField.stringValue
         if !k.isEmpty {
             let ok = store.setKey(k, for: id)
@@ -436,6 +476,9 @@ final class ProviderSettingsWindowController: NSWindowController {
                     store.upsert(cur)
                 }
                 refresh()
+                errField.stringValue="API key could not be saved. Check the connection URL or your Keychain access."
+                saveStatus.stringValue="API key was not saved."
+                layoutForm()
                 return false
             }
         }
@@ -444,6 +487,11 @@ final class ProviderSettingsWindowController: NSWindowController {
         if let row = store.store.profiles.firstIndex(where: { $0.id == id }) {
             tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
+        guard store.lastStoreError == nil else {
+            saveStatus.stringValue="Provider settings were not saved."
+            return false
+        }
+        saveStatus.stringValue="Provider settings saved."
         return true
     }
 
@@ -486,16 +534,37 @@ final class ProviderSettingsWindowController: NSWindowController {
     }
 
     @objc private func rowClicked() {
-        guard let id = selectedID, let p = store.profile(id) else { return }
-        nameField.stringValue = p.name
-        endpointField.stringValue = p.endpoint
-        modelField.stringValue = p.models.joined(separator: ", ")
-        keyField.stringValue = ""  // never show real key
-        paidCheck.state = p.paidOptIn ? .on : .off
-        extCheck.state = p.externalOptIn ? .on : .off
+        if selectedID != editingProfileID { loadSelectedEditor() }
+    }
+    private func loadSelectedEditor() {
+        let p=selectedID.flatMap{store.profile($0)}
+        if editingProfileID != p?.id { saveStatus.stringValue="" }
+        editingProfileID=p?.id
+        nameField.stringValue=p?.name ?? ""
+        endpointField.stringValue=p?.endpoint ?? ""
+        modelField.stringValue=p?.models.joined(separator:", ") ?? ""
+        keyField.stringValue="" // never display or carry a previous key
+        paidCheck.state=p?.paidOptIn==true ? .on : .off
+        extCheck.state=p?.externalOptIn==true ? .on : .off
+        for item in [nameField!,endpointField!,modelField!,keyField!,paidCheck!,extCheck!,removeButton!,enableButton!,mainButton!,saveButton!] as [NSControl] {
+            item.isEnabled=p != nil
+        }
+        enableButton.title=p?.enabled==true ? "Disable" : "Enable"
+        editHeading.stringValue=p.map{"Edit \($0.name)"} ?? "Provider details"
         updateConsentSummary()
         updateMoveAccessibility()
+        layoutForm()
     }
+
+    #if AGENT_TEST
+    var qaBody:NSView { body }
+    var qaScroll:NSScrollView { outerScroll }
+    var qaProfileScroll:NSScrollView { profileScroll }
+    var qaBackupScroll:NSScrollView { fallbackScroll }
+    var qaEditHeading:NSTextField { editHeading }
+    var qaSaveButton:NSButton { saveButton }
+    func qaLayout(){layoutForm()}
+    #endif
 
     /// Offscreen cacheDisplay only. Never orderFront, never makeKey, never app.run.
     func renderOffscreen() -> NSImage? {
@@ -520,44 +589,27 @@ extension ProviderSettingsWindowController: NSTableViewDataSource, NSTableViewDe
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = NSTableCellView()
-        let t = NSTextField(labelWithString: "")
-        let colW = tableColumn?.width ?? 120
-        t.frame = NSRect(x: 4, y: 6, width: max(40, colW - 8), height: tableView.rowHeight - 12)
-        t.font = .systemFont(ofSize: 11)
+        let cell=NSTableCellView(frame:NSRect(x:0,y:0,width:tableColumn?.width ?? 300,height:tableView.rowHeight))
+        let t=NSTextField(wrappingLabelWithString:"")
+        t.frame=NSRect(x:8,y:4,width:max(40,cell.bounds.width-16),height:cell.bounds.height-8)
+        t.autoresizingMask=[.width,.height]
+        t.font = .systemFont(ofSize:12)
+        t.maximumNumberOfLines=2
         t.lineBreakMode = .byTruncatingTail
-        t.maximumNumberOfLines = 3
-        t.usesSingleLineMode = false
-        cell.addSubview(t)
-        cell.textField = t
-
-        let isReadyCol = tableColumn?.identifier.rawValue == "ready"
-        if tableView === self.tableView, row < store.store.profiles.count {
-            let p = store.store.profiles[row]
-            let key = store.hasKey(p.id) ? "key✓" : "needsKey"
-            let ready = readiness(forProfileID: p.id) ?? .offline
-            if isReadyCol {
-                t.stringValue = ready.columnText
-                if case .blocked(let why) = ready {
-                    t.stringValue = "Blocked\n\(why)"
-                }
-            } else {
-                t.stringValue = "\(p.enabled ? "ON" : "OFF") \(p.name)  \(key)  paid=\(p.paidOptIn ? 1 : 0) ext=\(p.externalOptIn ? 1 : 0)\n\(p.endpoint)\n[\(p.models.joined(separator: ", "))]"
-            }
-            t.setAccessibilityLabel("\(p.name), \(p.enabled ? "enabled" : "disabled"), readiness \(ready.columnText)")
-        } else if tableView === self.fallbackTable, row < store.store.fallbacks.count {
-            let f = store.store.fallbacks[row]
-            let name = store.profile(f.providerID)?.name ?? f.providerID
-            let ready = readiness(forPair: f)
-            if isReadyCol {
-                t.stringValue = ready.columnText
-                if case .blocked(let why) = ready {
-                    t.stringValue = "Blocked\n\(why)"
-                }
-            } else {
-                t.stringValue = "#\(row + 1)  \(name)\n\(f.model)"
-            }
-            t.setAccessibilityLabel("Fallback \(row + 1), \(name), \(f.model), readiness \(ready.columnText)")
+        cell.addSubview(t);cell.textField=t
+        if tableView===self.tableView,row<store.store.profiles.count {
+            let p=store.store.profiles[row]
+            let state=p.enabled ? "Enabled" : "Disabled"
+            let key=store.hasKey(p.id) ? "Key saved" : "No key saved"
+            let main=store.store.mainProviderID==p.id ? " · Main AI" : ""
+            let detail=p.enabled && p.externalOptIn ? "Text requests enabled" : "Text requests off"
+            t.stringValue="\(p.name)\(main)\n\(state) · \(key) · \(detail)"
+            t.setAccessibilityLabel(t.stringValue)
+        }else if tableView===self.fallbackTable,row<store.store.fallbacks.count {
+            let f=store.store.fallbacks[row]
+            let name=store.profile(f.providerID)?.name ?? "Unavailable provider"
+            t.stringValue="\(row+1). \(name)\n\(f.model)"
+            t.setAccessibilityLabel("Backup \(row+1), \(name), \(f.model)")
         }
         return cell
     }
@@ -567,8 +619,8 @@ extension ProviderSettingsWindowController: NSTableViewDataSource, NSTableViewDe
         if tv === fallbackTable {
             updateMoveAccessibility()
         }
-        if tv === self.tableView {
-            updateConsentSummary()
+        if tv === self.tableView, !isRefreshing, selectedID != editingProfileID {
+            loadSelectedEditor()
         }
     }
 }

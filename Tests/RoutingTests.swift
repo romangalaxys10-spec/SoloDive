@@ -634,7 +634,7 @@ func runPrivacyTests(_ t: RoutingRecorder) {
 func runStatusTests(_ t: RoutingRecorder) {
     let tmp = RoutingTmp("status")
     let store = makePairStore(tmp)
-    let snap = AgentRuntimeAdapter.snapshot()
+    let snap = AgentRuntimeSnapshot(supported:false,blocked:true,zAIModel:"private-runtime-fixture",fallbackChainJSON:nil,reason:"private-reason-fixture")
 
     // Unwired static text.
     let unwired = SoloDiveRuntime.integrationStatusText
@@ -671,7 +671,7 @@ func runStatusTests(_ t: RoutingRecorder) {
     let uiNil = ProviderSettingsWindowController(store: store, agentSnap: snap)
     t.check("ui-configured-awaits-per-run-consent", uiNil.integrationField.stringValue.contains("Configured text providers ask before sending"), uiNil.integrationField.stringValue)
     t.check("ui-unwired-not-live", !uiNil.integrationField.stringValue.contains("live transport not authorized"))
-    t.check("ui-agent-blocked", uiNil.agentField.stringValue.contains("blocked=true"))
+    t.check("ui-agent-blocked", uiNil.agentField.stringValue.contains("unavailable"))
 
     // Settings window: offline runtime → offline injected.
     let uiOff = ProviderSettingsWindowController(store: store, agentSnap: snap)
@@ -687,7 +687,55 @@ func runStatusTests(_ t: RoutingRecorder) {
     t.check("ui-live", uiLive.integrationField.stringValue.contains("live transport not authorized"), uiLive.integrationField.stringValue)
     t.check("ui-live-not-offline", !uiLive.integrationField.stringValue.contains("offline transport injected"))
 
-    t.check("ui-write-still-blocked-note", uiOff.statusField.stringValue.contains("Agent! write blocked"))
+    t.check("ui-keychain-note", uiOff.statusField.stringValue.contains("macOS Keychain"))
+    t.check("ui-no-runtime-model-or-reason", !uiNil.agentField.stringValue.contains("private-"))
+    #if AGENT_TEST
+    let visualTmp=RoutingTmp("advanced-visual")
+    let vstore=ProviderStore(url:visualTmp.url("providers.json"),secrets:MockSecretStore(),home:URL(fileURLWithPath:visualTmp.root))
+    let wc=ProviderSettingsWindowController(store:vstore,agentSnap:snap)
+    func checkGeometry(_ label:String) {
+        wc.qaLayout()
+        let views=wc.qaBody.subviews.filter{!$0.isHidden}
+        t.check("advanced-\(label)-bounds",views.allSatisfy{wc.qaBody.bounds.contains($0.frame)})
+        t.check("advanced-\(label)-no-overlap",views.enumerated().allSatisfy{i,a in views.dropFirst(i+1).allSatisfy{!a.frame.intersects($0.frame)}})
+        t.check("advanced-\(label)-not-visible",wc.window?.isVisible==false)
+        t.check("advanced-\(label)-save-visible-footer",wc.qaSaveButton.superview === wc.window?.contentView && wc.qaSaveButton.frame.maxY < wc.qaScroll.frame.minY)
+    }
+    func render(_ label:String,dark:Bool,edit:Bool=false) {
+        guard let win=wc.window,let cv=win.contentView,let dir=ProcessInfo.processInfo.environment["SOLODIVE_QA_DIR"] else{return}
+        win.appearance=NSAppearance(named:dark ? .darkAqua : .aqua)
+        cv.layoutSubtreeIfNeeded()
+        let y=edit ? wc.qaEditHeading.frame.minY-10 : 0
+        wc.qaScroll.contentView.scroll(to:NSPoint(x:0,y:max(0,y)))
+        wc.qaScroll.reflectScrolledClipView(wc.qaScroll.contentView)
+        let chrome=cv.superview ?? cv
+        guard let rep=chrome.bitmapImageRepForCachingDisplay(in:chrome.bounds) else{t.check("advanced-render-\(label)",false);return}
+        win.appearance?.performAsCurrentDrawingAppearance{chrome.cacheDisplay(in:chrome.bounds,to:rep)}
+        let png=rep.representation(using:.png,properties:[:])
+        if let png { try? png.write(to:URL(fileURLWithPath:dir).appendingPathComponent("advanced-\(label).png")) }
+        t.check("advanced-render-\(label)",(png?.count ?? 0)>3000)
+    }
+    checkGeometry("empty")
+    t.check("advanced-empty-no-blank-tables",wc.qaProfileScroll.isHidden && wc.qaBackupScroll.isHidden && wc.qaEditHeading.isHidden)
+    render("empty-light",dark:false)
+    var example=makeZaiProfile();example.id="example-a";example.name="Example AI";example.endpoint="https://example-a.invalid/v1";example.models=["sample-main","sample-backup"];example.defaultModel="sample-main";example.keyService="provider.example-a"
+    var other=makeAgnesProfile();other.id="example-b";other.name="Another AI";other.endpoint="https://example-b.invalid/v1";other.models=["sample-other"];other.defaultModel="sample-other";other.keyService="provider.example-b"
+    vstore.upsert(example);vstore.upsert(other)
+    vstore.setMain(providerID:example.id,model:"sample-main")
+    vstore.setFallbacks([RoutePair(providerID:example.id,model:"sample-backup"),RoutePair(providerID:other.id,model:"sample-other")])
+    wc.refresh();checkGeometry("populated")
+    t.check("advanced-real-row-count",wc.tableView.numberOfRows==2 && wc.fallbackTable.numberOfRows==2)
+    t.check("advanced-list-height-compact",wc.qaProfileScroll.frame.height<130 && wc.qaBackupScroll.frame.height<130)
+    t.check("advanced-key-never-presented",wc.keyField.stringValue.isEmpty)
+    t.check("advanced-selected-editor",wc.nameField.stringValue=="Example AI")
+    wc.tableView.selectRowIndexes(IndexSet(integer:1),byExtendingSelection:false)
+    t.check("advanced-keyboard-selection-editor",wc.nameField.stringValue=="Another AI")
+    wc.tableView.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false)
+    render("populated-light",dark:false);render("populated-dark",dark:true)
+    render("populated-edit-light",dark:false,edit:true)
+    wc.window?.setContentSize(NSSize(width:380,height:580));checkGeometry("narrow")
+    render("narrow-dark",dark:true);render("narrow-edit-dark",dark:true,edit:true)
+    #endif
 }
 
 // MARK: - Entry

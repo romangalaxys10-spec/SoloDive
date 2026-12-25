@@ -85,7 +85,7 @@ final class HistoryMemoryDocumentView:NSView {
         let margin:CGFloat=18
         let total=max(1,width)
         let usable=max(1,total-margin*2)
-        var y:CGFloat=18
+        var y:CGFloat=12
         actionRows=0
         func placeLabel(_ label:NSTextField,x:CGFloat,width:CGFloat,y:CGFloat)->CGFloat{
             label.preferredMaxLayoutWidth=max(1,width)
@@ -97,9 +97,11 @@ final class HistoryMemoryDocumentView:NSView {
             switch row{
             case .text(let label,let gap):
                 y += placeLabel(label,x:margin,width:usable,y:y)+gap
-            case .full(let view,let height,let gap):
+            case .full(let view,let requestedHeight,let gap):
+                let editor=(view as? NSScrollView)?.documentView as? NSTextView
+                let height=editor?.isEditable == false && editor?.string.isEmpty == true ? min(86,requestedHeight) : requestedHeight
                 view.frame=NSRect(x:margin,y:y,width:usable,height:height)
-                if let scroll=view as? NSScrollView,let editor=scroll.documentView as? NSTextView{
+                if let scroll=view as? NSScrollView,let editor{
                     let cw=max(1,scroll.contentSize.width)
                     editor.minSize=NSSize(width:0,height:height);editor.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
                     editor.frame.size.width=cw;editor.textContainer?.containerSize=NSSize(width:cw,height:CGFloat.greatestFiniteMagnitude)
@@ -111,7 +113,7 @@ final class HistoryMemoryDocumentView:NSView {
                 }
                 y += height+gap
             case .fields(let fields):
-                let columns = usable>=480 && fields.count>=2 ? 2 : 1
+                let columns = usable>=360 && fields.count>=2 ? 2 : 1
                 let gutter:CGFloat=12,colWidth=(usable-CGFloat(columns-1)*gutter)/CGFloat(columns)
                 var index=0
                 while index<fields.count{
@@ -124,7 +126,7 @@ final class HistoryMemoryDocumentView:NSView {
                         _=placeLabel(field.label,x:x,width:fieldWidth,y:y)
                         field.control.frame=NSRect(x:x,y:y+labelHeight+2,width:fieldWidth,height:28)
                     }
-                    y += labelHeight+2+28+10;index+=columns
+                    y += labelHeight+2+28+6;index+=columns
                 }
             case .actions(let actions):
                 var x=margin
@@ -140,12 +142,12 @@ final class HistoryMemoryDocumentView:NSView {
                     a.frame=NSRect(x:x,y:y,width:w,height:h)
                     x += w+8;lineHeight=max(lineHeight,h)
                 }
-                y += lineHeight+9
+                y += lineHeight+6
             case .line(let line):
-                line.frame=NSRect(x:margin,y:y+2,width:usable,height:1);y+=14
+                line.frame=NSRect(x:margin,y:y+2,width:usable,height:1);y+=10
             }
         }
-        contentHeight=y+16
+        contentHeight=y+10
         if frame.width != total || frame.height != contentHeight{
             setFrameSize(NSSize(width:total,height:contentHeight))
         }
@@ -328,32 +330,27 @@ final class HistoryMemoryWindowController: NSWindowController {
         }
         typealias L=HistoryMemoryLayout
         var layout:[L.Row]=[]
-        let header=L.label(mode == .history ? "Task History" : "Memory Manager",size:23,weight:.semibold)
+        let header=L.label(mode == .history ? "Task History" : "Memory Manager",size:20,weight:.semibold)
         header.setAccessibilityRole(.staticText)
         layout.append(.text(header,gap:4))
         layout.append(.text(L.label(mode == .history
-            ? "Local history • exact project and session • no automatic replay or raw history import"
-            : "Local learning • exact project and session • approval enables preview only",
-            size:13,color:.secondaryLabelColor),gap:16))
+            ? "Local records. No automatic replay or raw history import."
+            : "Local learning. Approval enables preview only.",
+            size:12,color:.secondaryLabelColor),gap:8))
         layout.append(.text(L.heading("Scope"),gap:5))
         project.placeholderString="Project identifier";session.placeholderString="Session identifier"
         layout.append(.fields([L.field("Project identifier",control:project),L.field("Session identifier",control:session)]))
-        layout.append(.actions([button("Open scope",#selector(loadScope),help:"Browse only the exact project and session. This does not enable collection.")]))
+        let openScopeButton=button("Open scope",#selector(loadScope),help:"Browse only the exact project and session. This does not enable collection.")
         optIn.target=actionTarget;optIn.action=#selector(changeOptIn)
         optIn.setAccessibilityLabel("Collect local status metadata for this scope")
         optIn.setAccessibilityHelp("Opt-in status collection for the exact opened scope.")
         retention.removeAllItems();retention.addItems(withTitles:["7 days","30 days","90 days"])
         retention.selectItem(at:[7,30,90].firstIndex(of:retentionDays) ?? 1)
         retention.target=actionTarget;retention.action=#selector(changeRetention)
-        layout.append(.line(L.separator()))
         if mode == .history {
-            layout.append(.text(L.heading("Capture & retention"),gap:5))
-            layout.append(.actions([optIn,button("Use scope for new history",#selector(useScope),help:"Select this exact enabled scope for future task history.")]))
-            layout.append(.fields([L.field("Local history retention",control:retention,help:"Retention setting for the local history store.",maxWidth:210)]))
+            layout.append(.actions([openScopeButton,optIn,button("Use scope for new history",#selector(useScope),help:"Select this exact enabled scope for future task history.")]))
         }else{
-            layout.append(.text(L.heading("Local learning storage"),gap:5))
-            layout.append(.text(L.label("Store only explicit corrections. Suggestions are not executable.",color:.secondaryLabelColor),gap:5))
-            layout.append(.actions([button("Enable local memory",#selector(enableMemory),help:"Create local learning storage for this exact scope after confirmation.")]))
+            layout.append(.actions([openScopeButton,button("Enable local memory",#selector(enableMemory),help:"Create local learning storage for this exact scope after confirmation.")]))
         }
         layout.append(.line(L.separator()))
         layout.append(.text(L.heading(mode == .history ? "Find records" : "Find candidates"),gap:5))
@@ -396,10 +393,53 @@ final class HistoryMemoryWindowController: NSWindowController {
         }
         layout.append(.line(L.separator()))
         layout.append(.text(L.heading("Local data"),gap:5))
+        if mode == .history {
+            layout.append(.fields([L.field("Local history retention",control:retention,help:"Retention setting for the local history store.",maxWidth:210)]))
+        }
         layout.append(.actions([
             button(mode == .history ? "Delete record…" : "Delete lesson…",#selector(deleteItem),destructive:true),
             button("Clear scope…",#selector(clearScope),destructive:true),button("Export…",#selector(exportScope))]))
         return HistoryMemoryRootView(rows:layout,status:message)
+    }
+
+    /// Native empty-state affordances. These only disable controls that would
+    /// otherwise report missing scope/item; every action keeps its existing guards.
+    static func presentAvailability(root:HistoryMemoryRootView,controls:HistoryMemoryControls,mode:Mode,
+                                    validScope:Bool,hasRows:Bool,captureEnabled:Bool,memoryEnabled:Bool) {
+        let hasItem=validScope && hasRows
+        controls.optIn.isEnabled=validScope
+        controls.query.isEnabled=validScope
+        controls.filter.isEnabled=validScope
+        controls.items.isEnabled=hasItem
+        controls.titleField.isEnabled=hasItem
+        controls.notes.isEditable=hasItem
+        if !hasRows && controls.items.numberOfItems == 0 {
+            controls.items.addItem(withTitle:validScope ? "No matching items" : "Open a project and session first")
+        }
+        for b in root.document.subviews.compactMap({$0 as? NSButton}) where !(b is NSPopUpButton) && b !== controls.optIn {
+            guard let action=b.action else { continue }
+            switch action {
+            case #selector(loadScope): b.isEnabled=true
+            case #selector(useScope): b.isEnabled=validScope && captureEnabled
+            case #selector(enableMemory): b.isEnabled=validScope && !memoryEnabled
+            case #selector(refresh): b.isEnabled=validScope
+            case #selector(previewRecall), #selector(clearScope), #selector(exportScope):
+                b.isEnabled=validScope && (mode == .history || memoryEnabled)
+            default: b.isEnabled=hasItem
+            }
+        }
+        root.needsLayout=true
+        root.reflow()
+    }
+
+    private func updateAvailability() {
+        guard let root=window?.contentView as? HistoryMemoryRootView else {return}
+        let controls=HistoryMemoryControls(project:project,session:session,query:query,filter:filter,items:items,
+            titleField:titleField,notes:notes,message:message,optIn:optIn,retention:retention)
+        let scope=try? scopeOrThrow()
+        Self.presentAvailability(root:root,controls:controls,mode:mode,validScope:scope != nil,
+            hasRows:mode == .history ? !rows.isEmpty : !lessonRows.isEmpty,
+            captureEnabled:scope.map{history.enabled($0)} ?? false,memoryEnabled:review != nil)
     }
 
     private var modalWidth:CGFloat {min(440,max(280,(window?.contentView?.bounds.width ?? 440)-70))}
@@ -477,6 +517,7 @@ final class HistoryMemoryWindowController: NSWindowController {
     } }
     @objc private func refresh() {
         rows = []; lessonRows = []; items.removeAllItems(); titleField.stringValue = ""; notes.string = ""
+        defer { updateAvailability() }
         guard let scope = try? scopeOrThrow() else { message.stringValue = "Enter an exact project and session, then Open scope."; return }
         if mode == .history {
             rows = history.records(scope: scope, query: query.stringValue,

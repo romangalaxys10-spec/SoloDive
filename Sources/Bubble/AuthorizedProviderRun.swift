@@ -19,6 +19,15 @@ struct ProviderRunDestination: Equatable {
 
 struct ProviderRunDraft: Equatable {
     let routes: [ProviderRunDestination]
+    // Nil preserves Settings primary/fallback order. A manual one-task model
+    // is exactly one route, never implicitly falls back to another provider.
+    let oneTaskOverride: RoutePair?
+
+    init(routes: [ProviderRunDestination], oneTaskOverride: RoutePair? = nil) {
+        self.routes = routes
+        self.oneTaskOverride = oneTaskOverride
+    }
+
     static let maxRoutes = 6
     static let maxOutputTokens = 1024
     static let maxInputBytes = 12_000
@@ -27,12 +36,22 @@ struct ProviderRunDraft: Equatable {
 
     // No secret lookup or network when preparing the consent display.
     static func prepare(_ s: ProviderStoreV1) -> ProviderRunDraft? {
-        guard s.version == 1,
-              let id = s.mainProviderID, let model = s.mainModel,
-              !id.isEmpty, !model.isEmpty,
-              Set(s.profiles.map(\.id)).count == s.profiles.count else { return nil }
-        var pairs = [RoutePair(providerID: id, model: model)]
-        for candidate in s.fallbacks where !pairs.contains(candidate) { pairs.append(candidate) }
+        prepare(s, override: nil)
+    }
+
+    static func prepare(_ s: ProviderStoreV1, override: RoutePair?) -> ProviderRunDraft? {
+        guard s.version == 1, Set(s.profiles.map(\.id)).count == s.profiles.count else { return nil }
+        var pairs: [RoutePair]
+        if let pair = override {
+            guard let profile = s.profiles.first(where: { $0.id == pair.providerID }),
+                  profile.models.contains(pair.model) else { return nil }
+            pairs = [pair]
+        } else {
+            guard let id = s.mainProviderID, let model = s.mainModel,
+                  !id.isEmpty, !model.isEmpty else { return nil }
+            pairs = [RoutePair(providerID: id, model: model)]
+            for candidate in s.fallbacks where !pairs.contains(candidate) { pairs.append(candidate) }
+        }
         guard !pairs.isEmpty, pairs.count <= maxRoutes else { return nil }
         var routes: [ProviderRunDestination] = []
         for pair in pairs {
@@ -55,7 +74,7 @@ struct ProviderRunDraft: Equatable {
                 providerID: p.id, name: p.name, model: pair.model, endpoint: p.endpoint,
                 requestURL: requestURL, paidOptIn: p.paidOptIn, planHost: plan))
         }
-        return ProviderRunDraft(routes: routes)
+        return ProviderRunDraft(routes: routes, oneTaskOverride: override)
     }
 
     // Conservative local request bound. Provider billing/tokenization remain
@@ -98,6 +117,10 @@ struct ProviderRunConsent {
               tokenCap > 0, tokenCap <= ProviderRunDraft.tokenCap,
               let reserve = ProviderRunDraft.reserveTokens(prompt: prompt), reserve <= tokenCap,
               !compare || draft.routes.count >= 2 else { return nil }
+        if let pair = draft.oneTaskOverride {
+            guard draft.routes.count == 1, draft.routes[0].providerID == pair.providerID,
+                  draft.routes[0].model == pair.model, !compare else { return nil }
+        }
         for (route, price) in zip(draft.routes, pricesUSD) {
             guard price.isFinite, price >= 0,
                   route.planHost || price > 0,
@@ -174,7 +197,9 @@ final class AuthorizedProviderRun {
     }
 
     private func stillConfigured() -> Bool {
-        configuration().flatMap(ProviderRunDraft.prepare) == consent.draft
+        configuration().flatMap {
+            ProviderRunDraft.prepare($0, override: consent.draft.oneTaskOverride)
+        } == consent.draft
     }
 
     private func blocked(_ text: String, used: [String] = [], uncertain: Bool = false) -> TextOnlyOutcome {
@@ -374,7 +399,8 @@ enum ProviderConsentLayout {
     }
 
     static func summary(_ consent: ProviderRunConsent) -> String {
-        let mode = consent.compare ? "Advisory comparison (no actions)" : "Ordered fallback"
+        let mode = consent.draft.oneTaskOverride != nil ? "One-task selected model (no fallback)"
+            : (consent.compare ? "Advisory comparison (no actions)" : "Ordered fallback")
         return "\(mode) · up to \(consent.draft.routes.count) requests\n"
             + String(format: "Total local estimated USD ceiling: $%.4f\n", consent.costCapUSD)
             + "Local token hold: \(consent.tokenCap); up to \(ProviderRunDraft.maxOutputTokens) output tokens per request. No replay after uncertain failure. Provider billing can differ.\n\n"
@@ -434,7 +460,8 @@ final class ProviderConsentForm {
         document.addSubview(exactPrompt)
         y += 115
         var fields: [NSTextField] = [], popups: [NSPopUpButton] = [], labels: [NSTextField] = []
-        _ = addLabel("Possible destinations in order", weight: .semibold)
+        _ = addLabel(draft.oneTaskOverride == nil ? "Possible destinations in order"
+            : "Selected destination — one task only, no fallback", weight: .semibold)
         for (index, route) in draft.routes.enumerated() {
             labels.append(addLabel("\(index + 1). \(route.label)\n\(route.requestURL.absoluteString)", weight: .medium))
             _ = addLabel(route.planHost ? "USD estimate per call (0 only for plan quota)" : "USD estimate per call (required)")
@@ -491,7 +518,10 @@ enum ProviderRunConsentUI {
     static func makeConfirmation(_ consent: ProviderRunConsent, viewport: NSSize) -> NSAlert {
         let confirmation = NSAlert()
         confirmation.messageText = "Authorize this one text-only run?"
-        confirmation.informativeText = "Review every possible destination, the local estimated USD cap, and task text below. Scroll to read the full details. Only clicking Authorize once sends."
+        confirmation.informativeText = (consent.draft.oneTaskOverride == nil
+            ? "Review every possible destination, the local estimated USD cap, and task text below."
+            : "One-task model override: only this selected provider and model, no fallbacks or comparison. Review the exact destination, local estimated USD cap and task text.")
+            + " Scroll to read the full details. Only clicking Authorize once sends."
         confirmation.accessoryView = ProviderConsentLayout.readOnlyText(ProviderConsentLayout.summary(consent),
             width: viewport.width, height: viewport.height, label: "Exact destinations, budget and task text")
         // Default action is Cancel; Return must never authorize a send.

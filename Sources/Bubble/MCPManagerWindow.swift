@@ -1,6 +1,96 @@
 import AppKit
 
-private final class MCPManagerContentView:NSView { override var isFlipped:Bool {true} }
+// Production and offscreen tests use the same responsive native document.
+private final class MCPFlippedDocument:NSView { override var isFlipped:Bool{true} }
+
+final class MCPManagerLayout:NSView {
+    enum Row {
+        case text(NSTextField)
+        case field(NSTextField,NSView)
+        case actions([NSButton])
+        case full(NSView,CGFloat)
+    }
+    let scroll=NSScrollView()
+    let document:NSView=MCPFlippedDocument(frame:.zero)
+    let rows:[Row]
+    private(set) var actionRows=0
+    override var isFlipped:Bool {true}
+    init(rows:[Row]) {
+        self.rows=rows;super.init(frame:.zero)
+        scroll.hasVerticalScroller=true;scroll.hasHorizontalScroller=false
+        scroll.autohidesScrollers=false;scroll.documentView=document
+        scroll.setAccessibilityLabel("MCP manager controls")
+        addSubview(scroll)
+        for row in rows {
+            switch row {
+            case .text(let l):document.addSubview(l)
+            case .field(let l,let v):document.addSubview(l);document.addSubview(v)
+            case .actions(let buttons):buttons.forEach{document.addSubview($0)}
+            case .full(let v,_):document.addSubview(v)
+            }
+        }
+    }
+    required init?(coder:NSCoder){nil}
+    override func resizeSubviews(withOldSize oldSize:NSSize){super.resizeSubviews(withOldSize:oldSize);needsLayout=true}
+    override func layout(){super.layout();reflow()}
+    func reflow() {
+        scroll.frame=bounds
+        let w=max(1,scroll.contentSize.width),margin:CGFloat=18,usable=max(1,w-2*margin)
+        let paragraph=NSMutableParagraphStyle();paragraph.lineBreakMode = .byWordWrapping
+        var y:CGFloat=18;actionRows=0
+        func label(_ l:NSTextField,x:CGFloat,width:CGFloat,top:CGFloat)->CGFloat{
+            let font=l.font ?? .systemFont(ofSize:13)
+            let h=max(ceil(font.pointSize*1.4)+4,ceil((l.stringValue as NSString).boundingRect(
+                with:NSSize(width:max(1,width-4),height:100_000),options:[.usesLineFragmentOrigin,.usesFontLeading],
+                attributes:[.font:font,.paragraphStyle:paragraph]).height)+6)
+            l.preferredMaxLayoutWidth=width
+            l.frame=NSRect(x:x,y:top,width:width,height:h)
+            return h
+        }
+        for row in rows {
+            switch row {
+            case .text(let l):
+                y += label(l,x:margin,width:usable,top:y)+8
+            case .field(let l,let v):
+                // Never impose an intrinsic minimum for a long URL, path or menu item.
+                // Keep the full value editable/selectable; visible single-line text can scroll.
+                let side=usable>=590
+                if side {
+                    let h=label(l,x:margin,width:170,top:y)
+                    v.frame=NSRect(x:margin+182,y:y,width:usable-182,height:max(28,h))
+                    y += max(28,h)+8
+                } else {
+                    y += label(l,x:margin,width:usable,top:y)+2
+                    v.frame=NSRect(x:margin,y:y,width:usable,height:28);y+=36
+                }
+            case .actions(let buttons):
+                var x=margin,lineHeight:CGFloat=0
+                if !buttons.isEmpty {actionRows+=1}
+                for b in buttons {
+                    let size=b.intrinsicContentSize
+                    let bw=min(usable,max(82,ceil(size.width)+12)),bh=max(30,ceil(size.height)+4)
+                    if x>margin && x+bw>margin+usable+0.1 {y+=lineHeight+6;x=margin;lineHeight=0;actionRows+=1}
+                    b.frame=NSRect(x:x,y:y,width:bw,height:bh);x+=bw+8;lineHeight=max(lineHeight,bh)
+                }
+                y+=lineHeight+8
+            case .full(let v,let h):
+                v.frame=NSRect(x:margin,y:y,width:usable,height:h);y+=h+8
+                if let box=v as? NSScrollView,let editor=box.documentView as? NSTextView {
+                    let cw=max(1,box.contentSize.width)
+                    editor.minSize=NSSize(width:0,height:h);editor.maxSize=NSSize(width:CGFloat.greatestFiniteMagnitude,height:CGFloat.greatestFiniteMagnitude)
+                    editor.frame.size.width=cw;editor.textContainer?.containerSize=NSSize(width:cw,height:CGFloat.greatestFiniteMagnitude)
+                    if let manager=editor.layoutManager,let container=editor.textContainer {
+                        manager.ensureLayout(for:container)
+                        editor.frame.size.height=max(h,ceil(manager.usedRect(for:container).height+editor.textContainerInset.height*2+4))
+                    }
+                }
+            }
+        }
+        // Frame-based document geometry avoids competing width constraints.
+        let height=y+14
+        if document.frame.size != NSSize(width:w,height:height) {document.frame.size=NSSize(width:w,height:height)}
+    }
+}
 
 /// Native MCP profile editor and explicitly reviewed connection/read-only flow.
 /// Configuration/enable/open never starts a transport. The worker bridge
@@ -22,6 +112,7 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
     private let argumentsView=NSTextView()
     private let resultView=NSTextView()
     private var configButtons:[NSButton]=[]
+    private weak var managerLayout:MCPManagerLayout?
     private var workerBusy=false
     private var closing=false
     private var windowEpoch=0
@@ -49,13 +140,26 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         let w = NSWindow(contentRect: NSRect(x: 0,y:0,width:780,height:760),
             styleMask:[.titled,.closable,.resizable],backing:.buffered,defer:false)
         w.title = "SoloDive · MCP Manager"
-        w.minSize = NSSize(width:710,height:560)
+        w.contentMinSize = NSSize(width:360,height:300)
+        if let screen=w.screen ?? NSScreen.main {
+            let visible=screen.visibleFrame
+            w.setContentSize(NSSize(width:min(780,max(360,visible.width-36)),height:min(760,max(300,visible.height-70))))
+        }
         w.center()
         super.init(window:w)
         w.delegate = self
-        build(w)
+        w.contentView=build()
     }
     required init?(coder:NSCoder) { nil }
+    #if AGENT_TEST
+    init(fixtureEditor:MCPConfigurationEditor) {
+        editor=fixtureEditor;bridge=MCPManagerBridge(executionGate:SharedExecutionGate())
+        canAuthorizeExecution={false};super.init(window:nil)
+    }
+    func fixtureContent(select:UUID?) -> MCPManagerLayout {
+        let view=build();refresh(select:select);return view
+    }
+    #endif
 
     func showManager() {
         closing=false
@@ -88,15 +192,18 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         worker("Closing owned connection.",operation:{try b.disconnect(userConfirmed:true)},complete:{_ in})
     }
 
-    private func title(_ s:String) -> NSTextField { NSTextField(wrappingLabelWithString:s) }
+    private func title(_ s:String) -> NSTextField {
+        let f=NSTextField(wrappingLabelWithString:s);f.maximumNumberOfLines=0
+        f.lineBreakMode = .byWordWrapping;return f
+    }
     private func button(_ title:String,_ action:Selector) -> NSButton {
-        let b=NSButton(title:title,target:self,action:action); b.bezelStyle = .rounded; return b
+        let b=NSButton(title:title,target:self,action:action); b.bezelStyle = .rounded; b.setAccessibilityLabel(title);return b
     }
     private func configButton(_ title:String,_ action:Selector)->NSButton {
-        let b=button(title,action);configButtons.append(b);return b
+        let b=button(title,action);b.hasDestructiveAction=(action == #selector(deleteProfile) || action == #selector(removeKey));configButtons.append(b);return b
     }
     private func configure(_ b:NSButton,title:String,action:Selector) {
-        b.title=title;b.target=self;b.action=action;b.bezelStyle = .rounded
+        b.title=title;b.target=self;b.action=action;b.bezelStyle = .rounded;b.setAccessibilityLabel(title)
     }
     private func textBox(_ field:NSTextView,height:CGFloat,editable:Bool)->NSScrollView {
         let scroll=NSScrollView();scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder
@@ -107,105 +214,90 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         field.autoresizingMask=[.width]
         field.textContainer?.widthTracksTextView=true
         scroll.documentView=field
-        scroll.heightAnchor.constraint(equalToConstant:height).isActive=true
+        scroll.hasHorizontalScroller=false
+        scroll.autohidesScrollers=false
         return scroll
     }
-    private func row(_ views:[NSView]) -> NSStackView {
-        let v=NSStackView(views:views); v.orientation = .horizontal; v.alignment = .centerY; v.spacing=10; return v
+    private func fieldRow(_ name:String,_ field:NSView) -> MCPManagerLayout.Row {
+        let label=title(name);label.font = .systemFont(ofSize:12,weight:.medium)
+        label.textColor = .secondaryLabelColor;field.setAccessibilityLabel(name)
+        return .field(label,field)
     }
-    private func fieldRow(_ name:String,_ field:NSView) -> NSStackView {
-        let l=title(name); l.widthAnchor.constraint(equalToConstant:145).isActive=true
-        field.widthAnchor.constraint(greaterThanOrEqualToConstant:435).isActive=true
-        return row([l,field])
-    }
-    private func build(_ w:NSWindow) {
-        let root=MCPManagerContentView()
-        let scroll=NSScrollView();scroll.hasVerticalScroller=true;scroll.autohidesScrollers=true
-        scroll.documentView=root;root.translatesAutoresizingMaskIntoConstraints=false
-        NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo:scroll.contentView.topAnchor),
-            root.leadingAnchor.constraint(equalTo:scroll.contentView.leadingAnchor),
-            root.trailingAnchor.constraint(equalTo:scroll.contentView.trailingAnchor),
-            root.widthAnchor.constraint(equalTo:scroll.contentView.widthAnchor)
-        ])
-        let stack=NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing=10
-        stack.translatesAutoresizingMaskIntoConstraints=false; root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo:root.leadingAnchor,constant:22),
-            stack.trailingAnchor.constraint(equalTo:root.trailingAnchor,constant:-22),
-            stack.topAnchor.constraint(equalTo:root.topAnchor,constant:20),
-            stack.bottomAnchor.constraint(equalTo:root.bottomAnchor,constant:-20)
-        ])
-        let header=title("MCP Servers"); header.font = .systemFont(ofSize:24,weight:.semibold); stack.addArrangedSubview(header)
+    private func build() -> MCPManagerLayout {
+        var rows:[MCPManagerLayout.Row]=[]
+        func text(_ l:NSTextField){rows.append(.text(l))}
+        func actions(_ buttons:[NSButton]){rows.append(.actions(buttons))}
+        let header=title("MCP Servers"); header.font = .systemFont(ofSize:24,weight:.semibold); text(header)
         let intro=title("Configure local stdio or HTTPS servers. Enabling a configuration does not connect, launch or grant a tool permission.")
-        stack.addArrangedSubview(intro); intro.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        text(intro)
         profiles.target=self; profiles.action=#selector(selectProfile)
-        profiles.widthAnchor.constraint(greaterThanOrEqualToConstant:410).isActive=true
-        stack.addArrangedSubview(row([profiles,configButton("+ New",#selector(newProfile)),configButton("Delete…",#selector(deleteProfile))]))
+        rows.append(fieldRow("Saved profile",profiles))
+        actions([configButton("+ New",#selector(newProfile)),configButton("Delete…",#selector(deleteProfile))])
         labelField.placeholderString="A short server name (no secrets)"
-        stack.addArrangedSubview(fieldRow("Name",labelField))
+        rows.append(fieldRow("Name",labelField))
         transport.addItems(withTitles:["HTTPS endpoint","Local stdio"])
         transport.target=self; transport.action=#selector(changeTransport)
-        stack.addArrangedSubview(fieldRow("Transport",transport))
+        rows.append(fieldRow("Transport",transport))
         primaryField.placeholderString="https://example.org/mcp"
         scriptField.placeholderString="Optional absolute nonsecret script path"
-        stack.addArrangedSubview(fieldRow("Exact URL / executable",primaryField))
-        stack.addArrangedSubview(fieldRow("Script (stdio only)",scriptField))
+        rows.append(fieldRow("Exact URL / executable",primaryField))
+        rows.append(fieldRow("Script (stdio only)",scriptField))
         requiresKey.target=self; requiresKey.action=#selector(changeTransport)
-        stack.addArrangedSubview(requiresKey)
-        stack.addArrangedSubview(transportNotice); transportNotice.textColor = .secondaryLabelColor
-        transportNotice.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        requiresKey.setAccessibilityLabel("HTTPS requires credential")
+        actions([requiresKey])
+        text(transportNotice); transportNotice.textColor = .secondaryLabelColor
         scopeMenu.addItems(withTitles:MCPUserScopeMode.allCases.map(\.title))
-        stack.addArrangedSubview(fieldRow("Permission upper bound",scopeMenu))
+        rows.append(fieldRow("Permission upper bound",scopeMenu))
         toolField.placeholderString="Exact tool names, comma-separated (unverified until tools/list)"
-        stack.addArrangedSubview(fieldRow("Tool allow-list",toolField))
-        stack.addArrangedSubview(row([configButton("Save profile",#selector(saveProfile)),
+        rows.append(fieldRow("Tool allow-list",toolField))
+        actions([configButton("Save profile",#selector(saveProfile)),
             configButton("Enable…",#selector(enableProfile)),configButton("Disable",#selector(disableProfile)),
-            configButton("Review saved scope…",#selector(reviewTestPlan))]))
+            configButton("Review saved scope…",#selector(reviewTestPlan))])
         let keyHeader=title("Credential · macOS Keychain"); keyHeader.font = .systemFont(ofSize:14,weight:.semibold)
-        stack.addArrangedSubview(keyHeader)
+        text(keyHeader)
         keyField.placeholderString="Enter a new credential, never stored in the profile"
-        stack.addArrangedSubview(fieldRow("New credential",keyField))
-        stack.addArrangedSubview(row([configButton("Save to Keychain…",#selector(saveKey)),
-            configButton("Remove key…",#selector(removeKey))]))
-        stack.addArrangedSubview(credentialNotice); credentialNotice.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        rows.append(fieldRow("New credential",keyField))
+        actions([configButton("Save to Keychain…",#selector(saveKey)),
+            configButton("Remove key…",#selector(removeKey))])
+        text(credentialNotice)
         credentialNotice.textColor = .secondaryLabelColor
         status.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(status); status.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        text(status)
         let connectionHeader=title("Connection & read-only tools");connectionHeader.font = .systemFont(ofSize:18,weight:.semibold)
-        stack.addArrangedSubview(connectionHeader)
+        text(connectionHeader)
         let explanation=title("Test a saved, enabled profile only after a separate exact review. Tool list and call status below reflect observed protocol results; arbitrary mutations are unavailable.")
-        stack.addArrangedSubview(explanation);explanation.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        text(explanation)
         protocolMenu.addItems(withTitles:["MCP 2026-07-28 · modern","MCP 2025-11-25 · legacy"])
         protocolMenu.setAccessibilityLabel("MCP protocol version")
-        stack.addArrangedSubview(fieldRow("Protocol version",protocolMenu))
+        rows.append(fieldRow("Protocol version",protocolMenu))
         configure(connectButton,title:"Review Connect & Test…",action:#selector(reviewConnection))
         configure(disconnectButton,title:"Disconnect…",action:#selector(disconnect))
         configure(stopButton,title:"Stop",action:#selector(stop))
-        stack.addArrangedSubview(row([connectButton,disconnectButton,stopButton]))
+        actions([connectButton,disconnectButton,stopButton])
         connectionStatus.textColor = .secondaryLabelColor
-        stack.addArrangedSubview(connectionStatus);connectionStatus.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        text(connectionStatus)
         toolsMenu.target=self;toolsMenu.action=#selector(selectTool)
         toolsMenu.setAccessibilityLabel("Observed MCP tool")
-        stack.addArrangedSubview(fieldRow("Observed tool",toolsMenu))
+        rows.append(fieldRow("Observed tool",toolsMenu))
         let schemaLabel=title("Observed input schema (untrusted server data)")
-        stack.addArrangedSubview(schemaLabel)
+        text(schemaLabel)
         schemaView.setAccessibilityLabel("Observed input schema, untrusted server data")
         let schemaBox=textBox(schemaView,height:90,editable:false)
-        stack.addArrangedSubview(schemaBox);schemaBox.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
-        stack.addArrangedSubview(title("Exact JSON arguments · no passwords, keys or unreviewed private content"))
+        rows.append(.full(schemaBox,90))
+        text(title("Exact JSON arguments · no passwords, keys or unreviewed private content"))
         argumentsView.string="{}"
         argumentsView.setAccessibilityLabel("Exact JSON tool arguments")
         let argsBox=textBox(argumentsView,height:95,editable:true)
-        stack.addArrangedSubview(argsBox);argsBox.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
+        rows.append(.full(argsBox,95))
         configure(readButton,title:"Review Read-Only Call…",action:#selector(reviewRead))
-        stack.addArrangedSubview(readButton)
-        stack.addArrangedSubview(title("Observed response · untrusted plain text"))
+        actions([readButton])
+        text(title("Observed response · untrusted plain text"))
         resultView.setAccessibilityLabel("Observed untrusted tool response")
         let resultBox=textBox(resultView,height:125,editable:false)
-        stack.addArrangedSubview(resultBox);resultBox.widthAnchor.constraint(equalTo:stack.widthAnchor).isActive=true
-        w.contentView=scroll
+        rows.append(.full(resultBox,125))
+        let layout=MCPManagerLayout(rows:rows);managerLayout=layout
         updateConnectionControls()
+        return layout
     }
 
     private func refresh(select id: UUID?) {
@@ -259,6 +351,7 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         transportNotice.stringValue=remote ?
             "Exact HTTPS URL only. No redirects, user information, query strings or fragments." :
             "Connection testing supports only an explicitly trusted self-contained native executable. Script/interpreter profiles can be saved but cannot connect in this preview. No shell, flags or inherited environment."
+        managerLayout?.needsLayout=true
         let requires=remote && requiresKey.state == .on
         keyField.isEnabled = requires && selected?.keychainAccount != nil
         credentialNotice.stringValue=requires ?
@@ -356,7 +449,16 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         let view=bridge.viewState()
         let allowEdit=view.mayEdit && !workerBusy
         for v in [profiles,labelField,transport,primaryField,scopeMenu,toolField] as [NSControl] {v.isEnabled=allowEdit}
-        for b in configButtons {b.isEnabled=allowEdit}
+        // Never offer destructive or saved-profile actions for a blank new form.
+        for b in configButtons {
+            switch b.action {
+            case #selector(newProfile),#selector(saveProfile):b.isEnabled=allowEdit
+            case #selector(enableProfile):b.isEnabled=allowEdit && selected?.enabled==false
+            case #selector(disableProfile):b.isEnabled=allowEdit && selected?.enabled==true
+            case #selector(saveKey),#selector(removeKey):b.isEnabled=allowEdit && selected?.keychainAccount != nil
+            default:b.isEnabled=allowEdit && selected != nil
+            }
+        }
         scriptField.isEnabled=allowEdit && transport.indexOfSelectedItem==1
         requiresKey.isEnabled=allowEdit && transport.indexOfSelectedItem==0
         keyField.isEnabled=allowEdit && transport.indexOfSelectedItem==0 && requiresKey.state == .on && selected?.keychainAccount != nil
@@ -388,6 +490,7 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         let item=state.tools.first(where:{$0.name==name})
         if name != lastSelectedTool {argumentsView.string="{}";lastSelectedTool=name}
         schemaView.string=item.map{$0.reason+"\n"+$0.schemaPreview} ?? "No observed tool schema."
+        managerLayout?.needsLayout=true
         readButton.isEnabled = !workerBusy && state.state == .connected && item?.callable == true && state.sharedExecution.available && canAuthorizeExecution()
     }
 
@@ -495,11 +598,20 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
     private func confirmReview(_ title:String,text:String,action:String)->Bool {
         let a=NSAlert();a.messageText=title
         a.informativeText="Review the exact destination, scope and data. This is a one-time authorization."
-        let view=NSTextView(frame:NSRect(x:0,y:0,width:540,height:260))
+        let width=min(540,max(280,(window?.screen?.visibleFrame.width ?? 540)-100))
+        let view=NSTextView(frame:NSRect(x:0,y:0,width:width,height:260))
         view.string=text;view.isEditable=false;view.isRichText=false;view.font = .systemFont(ofSize:13)
         view.isVerticallyResizable=true;view.autoresizingMask=[.width];view.textContainer?.widthTracksTextView=true
-        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:540,height:260));scroll.hasVerticalScroller=true
+        let scroll=NSScrollView(frame:NSRect(x:0,y:0,width:width,height:260));scroll.hasVerticalScroller=true
         scroll.borderType = .bezelBorder;scroll.documentView=view
+        scroll.hasHorizontalScroller=false;scroll.autohidesScrollers=false
+        let contentWidth=max(1,scroll.contentSize.width)
+        view.frame.size.width=contentWidth
+        view.textContainer?.containerSize=NSSize(width:contentWidth,height:CGFloat.greatestFiniteMagnitude)
+        if let manager=view.layoutManager,let container=view.textContainer {
+            manager.ensureLayout(for:container)
+            view.frame.size.height=max(260,ceil(manager.usedRect(for:container).height+view.textContainerInset.height*2+4))
+        }
         a.accessoryView=scroll
         a.addButton(withTitle:action);a.addButton(withTitle:"Cancel")
         return a.runModal() == .alertFirstButtonReturn
@@ -509,6 +621,7 @@ final class MCPManagerWindowController: NSWindowController, NSWindowDelegate {
         a.addButton(withTitle:"Confirm"); a.addButton(withTitle:"Cancel"); return a.runModal() == .alertFirstButtonReturn
     }
     private func perform(_ action:() throws -> Void) {
+        defer {managerLayout?.needsLayout=true}
         do { try action() } catch { status.stringValue=error.localizedDescription }
     }
 }

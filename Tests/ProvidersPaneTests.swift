@@ -20,6 +20,21 @@ func agentTestDir() -> URL {
     return u
 }
 
+
+// No real secure storage: deterministic injected failures on each write.
+private final class FailingAddSecretStore: SecretStore {
+    var dict: [String:String] = [:]
+    var writes = 0
+    var failWrite: Int?
+    func set(_ secret:String,account:String)->Bool {
+        writes += 1
+        guard writes != failWrite else { return false }
+        dict[account] = secret; return true
+    }
+    func get(account:String)->String? { dict[account] }
+    func delete(account:String) { dict[account] = nil }
+}
+
 private func puxMakeTempRoot() -> URL {
     let u = URL(fileURLWithPath: "/tmp/pux-build/qt-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
@@ -206,30 +221,136 @@ func runPuxTests() -> Int32 {
         check("headline-empty", pane.headlineField.stringValue.contains("provider is the AI service"), pane.headlineField.stringValue)
         check("empty-fallback-text", pane.statusField.stringValue.contains("Backups are tried in order only after a temporary error"), pane.statusField.stringValue)
 
-        let p = pane.addProvider(name: "Z.ai", model: "glm-5.3-flash", kind: .zai, customEndpoint: "")
+        let p = pane.addProvider(name: "Z.ai", model: "glm-5.3-flash", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")
         check("add-profile-exists", p != nil && s.profile(p!.id) != nil)
         check("add-enabled", p?.enabled == true)
         check("add-paid-false", p?.paidOptIn == false && p?.externalOptIn == false)
-        check("add-needskey", p?.needsKey == true)
+        check("add-key-configured", p?.needsKey == false)
         check("add-endpoint", p?.endpoint == "https://api.z.ai/api/coding/paas/v4", p?.endpoint ?? "nil")
         check("add-models", p?.models == ["glm-5.3-flash"])
         check("add-primary-set", s.store.mainProviderID == p?.id && s.store.mainModel == "glm-5.3-flash", "\(s.store.mainProviderID ?? "nil")")
-        check("add-key-not-written", (s.secrets as? MockSecretStore)?.dict.isEmpty == true)
+        check("add-key-written-bound", p != nil && ProviderStore.endpointBoundKey(secrets:s.secrets,id:p!.id,endpoint:p!.endpoint) == "fixture-key-for-test")
         check("add-headline", pane.headlineField.stringValue.contains("Choose your main model"), pane.headlineField.stringValue)
         check("add-primary-popup", !pane.primaryPopup.itemTitles.contains("Add a provider first") && pane.primaryPopup.isEnabled, pane.primaryPopup.itemTitles.joined(separator: "|"))
         check("add-primary-title", pane.primaryPopup.itemTitles.first?.contains("Z.ai / glm-5.3-flash") == true, pane.primaryPopup.itemTitles.joined(separator: "|"))
 
         // Second add does not steal primary.
-        let p2 = pane.addProvider(name: "Agnes", model: "agnes-3.0-flash", kind: .agnes, customEndpoint: "")
+        let p2 = pane.addProvider(name: "Agnes", model: "agnes-3.0-flash", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")
         check("add-second-primary-kept", s.store.mainProviderID == p?.id, s.store.mainProviderID ?? "nil")
         check("add-second-exists", s.profile(p2?.id ?? "") != nil)
 
         // Empty model refused.
-        let bad = pane.addProvider(name: "X", model: "  ", kind: .zai, customEndpoint: "")
+        let bad = pane.addProvider(name: "X", model: "  ", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")
         check("add-empty-model-refused", bad == nil)
         // Custom without endpoint refused.
-        let bad2 = pane.addProvider(name: "C", model: "m", kind: .custom, customEndpoint: "")
+        let bad2 = pane.addProvider(name: "C", model: "m", kind: .custom, customEndpoint: "", apiKey: "fixture-key-for-test")
         check("add-custom-empty-endpoint-refused", bad2 == nil)
+    }
+
+
+    // Secure inline Add Provider: actual native controls, persisted exact
+    // endpoint binding, no implicit network approval, no plaintext metadata.
+    do {
+        let root = puxMakeTempRoot()
+        let store = puxMakeStore(root)
+        let pane = puxMakePane(root, store, opened:IntBox())
+        _ = sendAction(of:pane.addProviderButton)
+        check("secure-add-endpoint-visible", !pane.addEndpointField.isHidden && pane.addEndpointField.stringValue == ProviderKind.zai.presetEndpoint)
+        pane.addKindPopup.selectItem(at:ProviderKind.custom.rawValue)
+        _ = sendAction(of:pane.addKindPopup)
+        check("secure-add-custom-editable", pane.addEndpointField.isEditable)
+        pane.addNameField.stringValue = "Fixture service"
+        pane.addEndpointField.stringValue = "https://fixture.invalid/v1"
+        pane.addModelField.stringValue = "default-model"
+        let fixtureKey = "synthetic-provider-credential"
+        pane.addKeyField.stringValue = fixtureKey
+        check("secure-add-field-masked", pane.addKeyField.cell is NSSecureTextFieldCell)
+        check("secure-add-form-render", renderPanePNG(pane,width:380,height:470,dark:false,name:"provider-add-secure-form-380.png"))
+        _ = sendAction(of:pane.addConfirmButton)
+        let p = store.store.profiles.last!
+        let reloaded = ProviderStore(url:store.url,secrets:store.secrets,home:root)
+        check("secure-add-key-cleared-on-confirm", pane.addKeyField.stringValue.isEmpty)
+        check("secure-add-exact-bound", ProviderStore.endpointBoundKey(secrets:store.secrets,id:p.id,endpoint:p.endpoint) == fixtureKey)
+        check("secure-add-wrong-endpoint-refused", ProviderStore.endpointBoundKey(secrets:store.secrets,id:p.id,endpoint:"https://different.invalid/v1") == nil)
+        check("secure-add-disk-profile-exact", reloaded.profile(p.id) == p && p.defaultModel == "default-model" && p.enabled && !p.needsKey)
+        let metadata = try! String(contentsOf:store.url,encoding:.utf8)
+        check("secure-add-secret-not-metadata", !metadata.contains(fixtureKey))
+        check("secure-add-no-optin-approval", !p.paidOptIn && !p.externalOptIn && store.store.approved.isEmpty)
+        // Another provider must not replace the primary. Backup opens on
+        // that last-added exact ID; it can add models on that same provider.
+        let p2 = pane.addProvider(name:"Second",model:"second-default",kind:.custom,customEndpoint:"https://other.invalid/v1",apiKey:"fixture-key-other")!
+        _ = sendAction(of:pane.addFallbackButton)
+        check("same-provider-backup-preselected", pane.fallbackProviderPopup.selectedItem?.representedObject as? String == p2.id)
+        pane.fallbackModelField.stringValue = "second-backup"
+        _ = sendAction(of:pane.fallbackConfirmButton)
+        check("same-provider-backup-persisted", store.store.fallbacks == [RoutePair(providerID:p2.id,model:"second-backup")] && store.profile(p2.id)?.models.contains("second-backup") == true)
+        check("same-provider-backup-primary-kept", store.store.mainProviderID == p.id)
+        check("same-provider-backup-exact-duplicate-refused", !pane.addFallback(providerID:p2.id,model:"second-backup"))
+        _ = sendAction(of:pane.addModelButton)
+        check("same-provider-model-preselected", pane.fallbackProviderPopup.selectedItem?.representedObject as? String == p2.id)
+        pane.fallbackModelField.stringValue = "another-model"
+        _ = sendAction(of:pane.fallbackConfirmButton)
+        check("same-provider-model-without-backup", store.profile(p2.id)?.models.contains("another-model") == true && store.store.fallbacks.count == 1)
+        check("model-credential-like-refused", !pane.addModel(providerID:p2.id,model:"api_key=synthetic-value"))
+        check("backup-credential-like-refused", !pane.addFallback(providerID:p2.id,model:"api_key=synthetic-value"))
+        let beforeCorruption = try! Data(contentsOf:store.url)
+        try! Data("fixture-invalid-json".utf8).write(to:store.url)
+        check("backup-corrupt-store-refused", !pane.addFallback(providerID:p2.id,model:"cannot-save"))
+        check("model-corrupt-store-refused", !pane.addModel(providerID:p2.id,model:"cannot-save"))
+        check("backup-model-corrupt-bytes-preserved", (try? String(contentsOf:store.url,encoding:.utf8)) == "fixture-invalid-json")
+        try! beforeCorruption.write(to:store.url)
+        pane.refresh()
+        _ = sendAction(of:pane.addProviderButton)
+        pane.addKeyField.stringValue = "temporary-fixture-key"
+        _ = sendAction(of:pane.addCancelButton)
+        check("secure-add-cancel-clears-key", pane.addKeyField.stringValue.isEmpty)
+        _ = sendAction(of:pane.addProviderButton)
+        pane.addKeyField.stringValue = "temporary-fixture-key"
+        pane.addKindPopup.selectItem(at:ProviderKind.zai.rawValue)
+        _ = sendAction(of:pane.addKindPopup)
+        check("secure-add-changing-kind-clears-key", pane.addKeyField.stringValue.isEmpty)
+        _ = sendAction(of:pane.addCancelButton)
+        check("secure-add-refuses-insecure-key",pane.addProvider(name:"Insecure",model:"m",kind:.custom,customEndpoint:"http://fixture.invalid/v1",apiKey:fixtureKey) == nil)
+        check("secure-add-refuses-key-in-metadata",pane.addProvider(name:fixtureKey,model:"m",kind:.custom,customEndpoint:"https://fixture.invalid/v1",apiKey:fixtureKey) == nil)
+    }
+
+    do {
+        let root = puxMakeTempRoot()
+        let store = puxMakeStore(root)
+        let pane = puxMakePane(root,store,opened:IntBox())
+        let unconfigured = pane.addProvider(name:"Later",model:"m",kind:.custom,customEndpoint:"https://fixture.invalid/v1")!
+        check("remote-no-key-disabled", !unconfigured.enabled && unconfigured.needsKey && store.store.mainProviderID == nil && pane.primaryPopup.isEnabled == false)
+        let local = pane.addProvider(name:"Local",model:"m",kind:.ollama,customEndpoint:"")!
+        check("local-no-key-enabled", local.enabled && !local.needsKey && store.store.mainProviderID == local.id)
+        check("no-keys-written-for-blank", (store.secrets as? MockSecretStore)?.dict.isEmpty == true)
+    }
+
+    // Independent failure on each of the three endpoint-bound Keychain
+    // writes; old profile + credentials + on-disk metadata remain unchanged.
+    for failAt in 1...3 {
+        let root = puxMakeTempRoot()
+        let vault = FailingAddSecretStore()
+        let store = ProviderStore(url:root.appendingPathComponent("profiles.json"),secrets:vault,home:root)
+        let pane = puxMakePane(root,store,opened:IntBox())
+        let prior = pane.addProvider(name:"Existing",model:"m",kind:.zai,customEndpoint:"",apiKey:"existing-fixture-key")!
+        let before = vault.dict
+        let beforeBytes = try! Data(contentsOf:store.url)
+        vault.failWrite = vault.writes + failAt
+        let new = pane.addProvider(name:"New",model:"n",kind:.custom,customEndpoint:"https://new.invalid/v1",apiKey:"new-fixture-key")
+        check("key-write-\(failAt)-failure-no-phantom", new == nil && store.store.profiles == [prior] && store.store.mainProviderID == prior.id)
+        check("key-write-\(failAt)-failure-preserves-existing", vault.dict == before && (try? Data(contentsOf:store.url)) == beforeBytes)
+    }
+
+    do {
+        let root = puxMakeTempRoot()
+        let vault = FailingAddSecretStore()
+        let obstructed = root.appendingPathComponent("not-a-directory")
+        try! Data("fixture".utf8).write(to:obstructed)
+        let store = ProviderStore(url:obstructed.appendingPathComponent("profiles.json"),secrets:vault,home:root)
+        let pane = puxMakePane(root,store,opened:IntBox())
+        let new = pane.addProvider(name:"New",model:"n",kind:.custom,customEndpoint:"https://new.invalid/v1",apiKey:"fixture-key")
+        check("metadata-save-failure-refused", new == nil && store.store.profiles.isEmpty && store.store.mainProviderID == nil && vault.dict.isEmpty)
+        check("metadata-obstruction-preserved", (try? String(contentsOf:obstructed,encoding:.utf8)) == "fixture")
     }
 
     // MARK: Custom endpoint only when Kind = Custom
@@ -240,16 +361,16 @@ func runPuxTests() -> Int32 {
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
 
-        let z = pane.addProvider(name: "Z", model: "m", kind: .zai, customEndpoint: "https://evil.example/v1")
+        let z = pane.addProvider(name: "Z", model: "m", kind: .zai, customEndpoint: "https://evil.example/v1", apiKey: "fixture-key-for-test")
         check("custom-ignored-on-zai", z?.endpoint == "https://api.z.ai/api/coding/paas/v4", z?.endpoint ?? "nil")
-        let a = pane.addProvider(name: "A", model: "m", kind: .agnes, customEndpoint: "https://evil.example/v1")
+        let a = pane.addProvider(name: "A", model: "m", kind: .agnes, customEndpoint: "https://evil.example/v1", apiKey: "fixture-key-for-test")
         check("custom-ignored-on-agnes", a?.endpoint == "https://apihub.agnes-ai.com/v1", a?.endpoint ?? "nil")
         let o = pane.addProvider(name: "O", model: "m", kind: .ollama, customEndpoint: "https://evil.example/v1")
         check("custom-ignored-on-ollama", o?.endpoint == "http://127.0.0.1:11434/v1", o?.endpoint ?? "nil")
         check("ollama-no-key", o?.needsKey == false)
-        let c = pane.addProvider(name: "C", model: "m", kind: .custom, customEndpoint: "https://relay.internal.example/v1")
+        let c = pane.addProvider(name: "C", model: "m", kind: .custom, customEndpoint: "https://relay.internal.example/v1", apiKey: "fixture-key-for-test")
         check("custom-used-on-custom", c?.endpoint == "https://relay.internal.example/v1", c?.endpoint ?? "nil")
-        check("custom-needskey", c?.needsKey == true)
+        check("custom-key-configured", c?.needsKey == false)
     }
 
     // MARK: Add / remove / move fallback (same mutations the UI calls)
@@ -259,8 +380,8 @@ func runPuxTests() -> Int32 {
         let s = puxMakeStore(root)
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
-        let z = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "")!
-        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "")!
+        let z = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")!
+        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")!
         let o = pane.addProvider(name: "Ollama", model: "o1", kind: .ollama, customEndpoint: "")!
 
         check("fallback-add-first", pane.addFallback(providerID: a.id, model: "a1"))
@@ -312,8 +433,8 @@ func runPuxTests() -> Int32 {
         let s = puxMakeStore(root)
         let unused = IntBox()
         let pane = puxMakePane(root, s, opened: unused)
-        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "")!
-        let z = pane.addProvider(name: "Z.ai", model: "z1", kind: .zai, customEndpoint: "")!
+        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")!
+        let z = pane.addProvider(name: "Z.ai", model: "z1", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")!
         let okA = pane.addFallback(providerID: a.id, model: "a2")
         let okZ = pane.addFallback(providerID: z.id, model: "z1")
         check("gate-setup-fallbacks", okA && okZ && s.store.fallbacks.count == 2, "\(s.store.fallbacks)")
@@ -337,8 +458,8 @@ func runPuxTests() -> Int32 {
         let s = puxMakeStore(root)
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
-        let z = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "")!
-        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "")!
+        let z = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")!
+        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")!
         check("popup-two-items", pane.primaryPopup.numberOfItems == 2, "\(pane.primaryPopup.numberOfItems)")
         pane.primaryPopup.selectItem(at: 1)
         _ = sendAction(of: pane.primaryPopup) // NSPopUpButton action
@@ -358,8 +479,8 @@ func runPuxTests() -> Int32 {
         let s = puxMakeStore(root)
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
-        _ = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "")
-        _ = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "")
+        _ = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")
+        _ = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")
         _ = pane.addFallback(providerID: s.store.profiles[1].id, model: "a1")
 
         let strings = collectUserVisibleStrings(pane)
@@ -384,8 +505,8 @@ func runPuxTests() -> Int32 {
         let s = puxMakeStore(root)
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
-        let z = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "")!
-        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "")!
+        let z = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")!
+        let a = pane.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")!
         _ = pane.addFallback(providerID: a.id, model: "a1")
         _ = pane.addFallback(providerID: z.id, model: "m2")
 
@@ -461,6 +582,7 @@ func runPuxTests() -> Int32 {
         pane.addNameField.stringValue = "Z.ai"
         pane.addModelField.stringValue = "glm-5.3-flash"
         pane.addKindPopup.selectItem(at: ProviderKind.zai.rawValue)
+        pane.addKeyField.stringValue = "fixture-key-form"
         _ = sendAction(of: pane.addConfirmButton)
         check("form-add-created", s.store.profiles.count == 1, "\(s.store.profiles.count)")
         check("form-add-primary", s.store.mainProviderID != nil)
@@ -517,12 +639,13 @@ func runPuxTests() -> Int32 {
         let s2 = puxMakeStore(root2)
         let opened2 = IntBox()
         let pane2 = puxMakePane(root2, s2, opened: opened2)
-        let a = pane2.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "")!
+        let a = pane2.addProvider(name: "Agnes", model: "a1", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")!
+        let beforeImportSecrets = (s2.secrets as? MockSecretStore)?.dict
         _ = pane2.addFallback(providerID: a.id, model: "a2")
         _ = pane2.importLegacy(snap)
         check("import-keep-main", s2.store.mainProviderID == a.id, s2.store.mainProviderID ?? "nil")
         check("import-keep-chain", s2.store.fallbacks == [RoutePair(providerID: a.id, model: "a2")], "\(s2.store.fallbacks)")
-        check("import-never-set-secret-2", (s2.secrets as? MockSecretStore)?.dict.isEmpty == true)
+        check("import-never-set-secret-2", (s2.secrets as? MockSecretStore)?.dict == beforeImportSecrets)
     }
 
     // MARK: Open callback, no orderFront, unwired never Ready
@@ -537,7 +660,7 @@ func runPuxTests() -> Int32 {
         check("pane-open-callback", opened.value == 1, "opened=\(opened.value)")
         check("advanced-title", pane.openButton.title.contains("Keys & options"), pane.openButton.title)
 
-        _ = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "")
+        _ = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")
         let r = pane.routeField.stringValue
         // Unwired / missing key is never Ready. Key missing is the honest first gap.
         check("route-unwired-not-ready", !r.contains("Ready"), r)
@@ -557,8 +680,8 @@ func runPuxTests() -> Int32 {
         let s = puxMakeStore(root)
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
-        let z = pane.addProvider(name: "Z.ai", model: "glm-5.3-flash", kind: .zai, customEndpoint: "")!
-        let a = pane.addProvider(name: "Agnes", model: "agnes-3.0-flash", kind: .agnes, customEndpoint: "")!
+        let z = pane.addProvider(name: "Z.ai", model: "glm-5.3-flash", kind: .zai, customEndpoint: "", apiKey: "fixture-key-for-test")!
+        let a = pane.addProvider(name: "Agnes", model: "agnes-3.0-flash", kind: .agnes, customEndpoint: "", apiKey: "fixture-key-for-test")!
         _ = pane.addFallback(providerID: a.id, model: "agnes-3.0-flash")
         _ = pane.addFallback(providerID: z.id, model: "fixture-alternate-model")
         return pane
@@ -632,8 +755,8 @@ func runPuxTests() -> Int32 {
         let root = puxMakeTempRoot()
         let store = puxMakeStore(root)
         let pane = puxMakePane(root, store, opened: IntBox())
-        let a = pane.addProvider(name: "Same", model: "a1,a2", kind: .custom, customEndpoint: "https://alpha.invalid/v1")!
-        let b = pane.addProvider(name: "Same", model: "b1", kind: .custom, customEndpoint: "https://beta.invalid/v1")!
+        let a = pane.addProvider(name: "Same", model: "a1,a2", kind: .custom, customEndpoint: "https://alpha.invalid/v1", apiKey: "fixture-key-for-test")!
+        let b = pane.addProvider(name: "Same", model: "b1", kind: .custom, customEndpoint: "https://beta.invalid/v1", apiKey: "fixture-key-for-test")!
         check("model-list-created", store.profile(a.id)?.models == ["a1","a2"])
         check("separate-provider-labels", pane.primaryPopup.itemTitles.contains { $0.contains("alpha.invalid") } && pane.primaryPopup.itemTitles.contains { $0.contains("beta.invalid") })
         check("add-model-independent", pane.addModel(providerID: b.id, model: "b2") && store.store.fallbacks.isEmpty)
@@ -654,7 +777,9 @@ func runPuxTests() -> Int32 {
             _ = sendAction(of: pane.addKindPopup)
             pane.layoutSubtreeIfNeeded()
             check("provider-form-width-\(w)", pane.addModelField.frame.maxX <= pane.addFormContainer.bounds.width+1
-                && pane.addEndpointField.frame.maxX <= pane.addFormContainer.bounds.width+1)
+                && pane.addEndpointField.frame.maxX <= pane.addFormContainer.bounds.width+1
+                && pane.addKeyField.frame.maxX <= pane.addFormContainer.bounds.width+1
+                && pane.addKeyField.frame.minY >= pane.addEndpointField.frame.maxY)
             _ = sendAction(of: pane.addCancelButton)
             _ = sendAction(of: pane.addModelButton)
             pane.layoutSubtreeIfNeeded()
@@ -673,7 +798,7 @@ func runPuxTests() -> Int32 {
             let name = "Provider " + String(repeating: "LongName", count: 7) + String(i)
             let model = "model-" + String(repeating: "token", count: 30) + String(i)
             let p = pane.addProvider(name: name, model: model, kind: .custom,
-                customEndpoint: "https://route\(i).invalid/" + String(repeating: "long-endpoint-segment", count: 12))!
+                customEndpoint: "https://route\(i).invalid/" + String(repeating: "long-endpoint-segment", count: 12), apiKey: "fixture-key-for-test")!
             var ready = p; ready.externalOptIn = true; ready.paidOptIn = true
             store.upsert(ready)
             _ = store.setKey("synthetic-only-\(i)", for: p.id)
