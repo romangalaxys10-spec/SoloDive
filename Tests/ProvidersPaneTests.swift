@@ -201,10 +201,10 @@ func runPuxTests() -> Int32 {
         let opened = IntBox()
         let pane = puxMakePane(root, s, opened: opened)
 
-        check("primary-empty-none-yet", pane.primaryPopup.itemTitles.contains("None yet"), pane.primaryPopup.itemTitles.joined(separator: "|"))
+        check("primary-empty-none-yet", pane.primaryPopup.itemTitles.contains("Add a provider first"), pane.primaryPopup.itemTitles.joined(separator: "|"))
         check("primary-empty-disabled", !pane.primaryPopup.isEnabled)
-        check("headline-empty", pane.headlineField.stringValue == "No providers yet", pane.headlineField.stringValue)
-        check("empty-fallback-text", pane.statusField.stringValue.contains("If the Primary fails"), pane.statusField.stringValue)
+        check("headline-empty", pane.headlineField.stringValue.contains("provider is the AI service"), pane.headlineField.stringValue)
+        check("empty-fallback-text", pane.statusField.stringValue.contains("Backups are tried in order only after a temporary error"), pane.statusField.stringValue)
 
         let p = pane.addProvider(name: "Z.ai", model: "glm-5.3-flash", kind: .zai, customEndpoint: "")
         check("add-profile-exists", p != nil && s.profile(p!.id) != nil)
@@ -215,8 +215,8 @@ func runPuxTests() -> Int32 {
         check("add-models", p?.models == ["glm-5.3-flash"])
         check("add-primary-set", s.store.mainProviderID == p?.id && s.store.mainModel == "glm-5.3-flash", "\(s.store.mainProviderID ?? "nil")")
         check("add-key-not-written", (s.secrets as? MockSecretStore)?.dict.isEmpty == true)
-        check("add-headline", pane.headlineField.stringValue.contains("1 providers"), pane.headlineField.stringValue)
-        check("add-primary-popup", !pane.primaryPopup.itemTitles.contains("None yet") && pane.primaryPopup.isEnabled, pane.primaryPopup.itemTitles.joined(separator: "|"))
+        check("add-headline", pane.headlineField.stringValue.contains("Choose your main model"), pane.headlineField.stringValue)
+        check("add-primary-popup", !pane.primaryPopup.itemTitles.contains("Add a provider first") && pane.primaryPopup.isEnabled, pane.primaryPopup.itemTitles.joined(separator: "|"))
         check("add-primary-title", pane.primaryPopup.itemTitles.first?.contains("Z.ai / glm-5.3-flash") == true, pane.primaryPopup.itemTitles.joined(separator: "|"))
 
         // Second add does not steal primary.
@@ -266,7 +266,7 @@ func runPuxTests() -> Int32 {
         check("fallback-add-first", pane.addFallback(providerID: a.id, model: "a1"))
         check("fallback-add-second", pane.addFallback(providerID: o.id, model: "o1"))
         check("fallback-order", s.store.fallbacks.map { $0.providerID } == [a.id, o.id], "\(s.store.fallbacks)")
-        check("fallback-count-headline", pane.headlineField.stringValue.contains("2 fallbacks"), pane.headlineField.stringValue)
+        check("fallback-count-headline", pane.headlineField.stringValue.contains("Backups are optional"), pane.headlineField.stringValue)
 
         // Duplicate of primary not added.
         check("fallback-primary-dup-refused", !pane.addFallback(providerID: z.id, model: "m1"))
@@ -364,14 +364,14 @@ func runPuxTests() -> Int32 {
 
         let strings = collectUserVisibleStrings(pane)
         let joined = strings.joined(separator: "\n")
-        check("copy-primary", strings.contains("Primary"), "Primary")
-        check("copy-fails-next", strings.contains("If this one fails, try next"), "header")
-        check("copy-advanced", strings.contains { $0.contains("Advanced") }, joined)
+        check("copy-primary", strings.contains("Main AI"), "Main AI")
+        check("copy-fails-next", strings.contains("Backup models"), "header")
+        check("copy-advanced", strings.contains { $0.contains("Keys & options") }, joined)
         check("copy-add-provider", strings.contains("+ Provider"))
-        check("copy-add-fallback", strings.contains("+ Fallback"))
+        check("copy-add-fallback", strings.contains("+ Backup"))
         check("copy-apikey-hint", strings.contains(ProvidersPaneView.apiKeyHint))
         check("copy-status-plain", strings.contains(ProvidersPaneView.statusPlainWords))
-        check("copy-empty-fallback", strings.contains("None. SoloDive uses only the Primary."))
+        check("copy-empty-fallback", strings.contains(ProvidersPaneView.emptyFallbackText))
         check("no-routepair-label", !joined.contains("RoutePair"), "jargon")
         check("no-ordered-fallback-chain", !joined.lowercased().contains("ordered fallback chain"), "jargon")
         check("no-routepair-a11y", !joined.contains("RoutePair"))
@@ -505,7 +505,7 @@ func runPuxTests() -> Int32 {
         check("import-key-flag", s.store.legacyApiKeyNotMigrated)
         check("import-no-secret", (s.secrets as? MockSecretStore)?.dict.isEmpty == true)
         check("import-no-sk", !pane.statusField.stringValue.contains("sk-"))
-        check("import-button-disabled", !pane.importButton.isEnabled && pane.importButton.title.contains("already"), pane.importButton.title)
+        check("import-button-disabled", !pane.importButton.isEnabled && pane.importButton.title.contains("imported"), pane.importButton.title)
         check("import-existing-main-kept-empty", s.store.mainProviderID == nil || s.profile(s.store.mainProviderID ?? "") != nil)
 
         let notes2 = pane.importLegacy(snap)
@@ -535,7 +535,7 @@ func runPuxTests() -> Int32 {
         check("pane-init-no-open", opened.value == 0)
         _ = sendAction(of: pane.openButton)
         check("pane-open-callback", opened.value == 1, "opened=\(opened.value)")
-        check("advanced-title", pane.openButton.title.contains("Advanced"), pane.openButton.title)
+        check("advanced-title", pane.openButton.title.contains("Keys & options"), pane.openButton.title)
 
         _ = pane.addProvider(name: "Z.ai", model: "m1", kind: .zai, customEndpoint: "")
         let r = pane.routeField.stringValue
@@ -543,7 +543,7 @@ func runPuxTests() -> Int32 {
         check("route-unwired-not-ready", !r.contains("Ready"), r)
         check("route-unwired-needs-external-optin", r.contains("external text requests"), r)
         check("status-no-sk", !pane.statusField.stringValue.contains("sk-"))
-        check("status-plain", pane.statusField.stringValue.contains("If the Primary fails"), pane.statusField.stringValue)
+        check("status-plain", pane.statusField.stringValue.contains("Backups are tried in order only after a temporary error"), pane.statusField.stringValue)
 
         // Import button with no onImportLegacy handler is a no-op, not a crash.
         _ = sendAction(of: pane.importButton)
@@ -620,7 +620,7 @@ func runPuxTests() -> Int32 {
         pane.layoutSubtreeIfNeeded()
         let img = pane.renderOffscreen()
         check("offscreen-image", img != nil && (img?.size.width ?? 0) > 100)
-        check("chain-field-exists", pane.chainField != nil)
+        check("chain-field-exists-hidden", pane.chainField != nil && pane.chainField.isHidden)
         check("headline-field-exists", pane.headlineField != nil)
         check("status-field-exists", pane.statusField != nil)
         check("open-button-exists", pane.openButton != nil)

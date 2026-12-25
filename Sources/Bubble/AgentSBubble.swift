@@ -701,33 +701,34 @@ final class SettingsWindowController: NSWindowController {
         pane.clipsToBounds = true
         settingsBody.addSubview(pane)
         providersPane = pane
+        pane.showTemplateImport = legacyRevealed
         pane.onPreferredHeightChanged = { [weak self] _ in self?.layoutSettings() }
         bodyHeading = label("AI Providers", heading: true)
-        templateToggle = check("Connection template (no key)")
+        templateToggle = check("Optional connection template (advanced)")
         templateToggle.target = self; templateToggle.action = #selector(toggleLegacy)
         templateToggle.setAccessibilityLabel("Show or hide optional connection template fields")
 
-        let presetLabel = label("AI Preset")
+        let presetLabel = label("Service preset")
         presetPopup = NSPopUpButton()
         presetPopup.addItems(withTitles: ["Z.ai Coding Plan (glm-5.3-flash)", "Agnes (agnes-3.0-flash)", "Local Ollama", "Custom"])
         presetPopup.target = self; presetPopup.action = #selector(presetChanged)
         presetPopup.setAccessibilityLabel("Connection template preset")
         settingsBody.addSubview(presetPopup)
-        let urlLabel = label("Base URL")
+        let urlLabel = label("Connection URL")
         urlField = NSTextField(); urlField.setAccessibilityLabel("Connection template base URL")
         settingsBody.addSubview(urlField)
         let modelLabel = label("Main Model")
         modelField = NSTextField(); modelField.setAccessibilityLabel("Connection template main model")
         settingsBody.addSubview(modelField)
-        let fallbackLabel = label("Fallback Model")
+        let fallbackLabel = label("Backup model")
         fallbackField = NSTextField(); fallbackField.setAccessibilityLabel("Connection template fallback model")
         settingsBody.addSubview(fallbackField)
         let providerHint = NSTextField(wrappingLabelWithString:
-            "Template only. Set keys in AI Providers; old settings are not imported.")
+            "Optional preset only. Import adds a disabled provider, not an API key. Use Keys & options to connect your account.")
         providerHint.font = .systemFont(ofSize: 11)
         providerHint.textColor = .secondaryLabelColor
         settingsBody.addSubview(providerHint)
-        copyButton = NSButton(title: "Copy URL + Models", target: self, action: #selector(copySummary))
+        copyButton = NSButton(title: "Copy template details", target: self, action: #selector(copySummary))
         copyButton.bezelStyle = .rounded
         settingsBody.addSubview(copyButton)
         legacyViews = [presetLabel, presetPopup, urlLabel, urlField,
@@ -736,14 +737,14 @@ final class SettingsWindowController: NSWindowController {
         controlHeading = label("Control & voice", heading: true)
         controlLabel = label("Control mode")
         targetPopup = NSPopUpButton()
-        targetPopup.addItems(withTitles: ["Live Mac Control (Agent!)", "Sandbox"])
+        targetPopup.addItems(withTitles: ["Mac control (Agent! when available)", "Sandbox"])
         targetPopup.setAccessibilityLabel("Control mode")
         settingsBody.addSubview(targetPopup)
-        liveCheck = check("Live Voice Mode (auto-send after 1.4s silence)")
-        loopCheck = check("Continuous hands-free re-arm")
+        liveCheck = check("Auto-submit spoken requests (1.4s pause)")
+        loopCheck = check("Keep listening after replies")
         loopCheck.toolTip = "Say stop to end the continuous voice loop."
-        speakCheck = check("Speak confirmations (echo-suppressed TTS)")
-        localCheck = check("Reviewed local app opening (background)")
+        speakCheck = check("Read confirmations aloud")
+        localCheck = check("Allow reviewed local app opening")
 
         // Management actions belong to the form, never the title bar.
         if onOpenMemory != nil || onOpenMCP != nil {
@@ -818,8 +819,8 @@ final class SettingsWindowController: NSWindowController {
         place(templateToggle, height: 22, gap: 10)
         if legacyRevealed {
             for i in stride(from: 0, to: 8, by: 2) { fieldRow(legacyViews[i], legacyViews[i+1]) }
-            place(legacyViews[8], height: 38)
-            copyButton.frame = NSRect(x: pad, y: y, width: 150, height: 26)
+            place(legacyViews[8], height: 46)
+            copyButton.frame = NSRect(x: pad, y: y, width: 170, height: 26)
             y += 36
         }
         place(controlHeading, height: 24)
@@ -852,6 +853,7 @@ final class SettingsWindowController: NSWindowController {
     private func applyLegacyHidden() {
         for view in legacyViews { view.isHidden = !legacyRevealed }
         templateToggle.state = legacyRevealed ? .on : .off
+        providersPane?.showTemplateImport = legacyRevealed
         layoutSettings(resetScroll: true)
     }
 

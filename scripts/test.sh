@@ -62,6 +62,37 @@ done
 SUITES=(AgentTest SafetyTests AgentContractTests ManualSubmitTests HTTPSAdapterTests RoutingTests MorphTests VisTests ContextStoreTests SetLaneTests URLProtocolFallbackTests RunGateTests UpstreamStopTests DiscordInsertTests ProvidersPaneTests LearningTests HistoryMemoryStoreTests ScopedLearningReviewTests MCPCapabilityTests AuthorizedProviderRunTests CompanionLaunchTests CompetitiveFeaturesTests MCPManagerStoreTests NativeScopedAdapterTests MCPTransportTests LearningCandidateEvalTests LocalContextPickerTests LocalOpenFlowTests WorkflowRecipeStoreTests MCPManagerBridgeTests NativeTeachHostTests RunTimelineTests ExplicitTakeoverTests HistoryMemoryLayoutTests SharedExecutionTests)
 if [[ $# -gt 0 ]]; then SUITES=("$@"); fi
 
+# Optional bounded parallel execution of the *same* isolated suites. Each
+# child uses its own test root and executable; only this full clean-commit
+# parent can write the publication marker, after every child succeeds.
+JOBS="${SOLODIVE_TEST_JOBS:-1}"
+if [[ $# == 0 && "$JOBS" =~ ^[2-4]$ ]]; then
+  failed=0; pids=(); pending=0
+  for suite in "${SUITES[@]}"; do
+    SOLODIVE_TEST_JOBS=1 /bin/bash "$ROOT/scripts/test.sh" "$suite" >"$TESTROOT/$suite.summary.log" 2>&1 &
+    pids+=("$!"); pending=$((pending + 1))
+    if [[ "$pending" -ge "$JOBS" ]]; then
+      for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+      pids=(); pending=0
+    fi
+  done
+  if [[ "$pending" -gt 0 ]]; then
+    for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  fi
+  for suite in "${SUITES[@]}"; do
+    summary="$TESTROOT/$suite.summary.log"
+    if [[ ! -f "$summary" ]] || ! grep -q '^All requested offline suites passed\.' "$summary"; then failed=1; fi
+    [[ ! -f "$summary" ]] || grep -v '^All requested offline suites passed\.' "$summary" || true
+  done
+  if [[ "$failed" != 0 ]]; then echo "One or more offline suites failed. $TESTROOT"; exit 1; fi
+  if [[ -n "$TEST_COMMIT" && "$(git rev-parse HEAD)" == "$TEST_COMMIT" && -z "$(git status --porcelain)" ]]; then
+    printf '%s\n' "$TEST_COMMIT" > "$TESTROOT/tested-commit"
+    mv "$TESTROOT/tested-commit" dist/tested-commit
+  fi
+  echo "All requested offline suites passed. $TESTROOT"
+  exit 0
+fi
+
 FAILED=0
 for suite in "${SUITES[@]}"; do
   case "$suite" in

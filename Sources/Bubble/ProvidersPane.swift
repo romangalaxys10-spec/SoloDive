@@ -117,26 +117,26 @@ enum ProvidersSummary {
     /// Actual text route requires per-task consent, not old persistent approval
     /// records. This is a configuration hint, never a live connection test.
     static func textRouteHint(_ s: ProviderStore) -> String {
-        guard !s.corrupt else { return "Provider settings unreadable; no send." }
+        guard !s.corrupt else { return "Provider settings could not be read. Nothing will be sent." }
         guard let id = s.store.mainProviderID, let model = s.store.mainModel,
-              let p = s.profile(id), p.enabled else { return "Choose an enabled Primary model." }
+              let p = s.profile(id), p.enabled else { return "Add a provider, then choose a main model." }
         let label = "\(ProvidersPaneModel.providerLabel(p, store: s.store)) / \(model)"
         let pairs = [RoutePair(providerID: id, model: model)] + s.store.fallbacks
         for pair in pairs {
             guard let profile = s.profile(pair.providerID), profile.enabled else {
-                return "Remove or enable the unavailable fallback. No send."
+                return "A backup model is unavailable. Remove it or enable its provider. Nothing will be sent."
             }
             guard let ep = EndpointPolicy.parse(profile.endpoint) else {
-                return "HTTPS required for \(profile.name). Local HTTP is not wired."
+                return "\(profile.name) needs a secure HTTPS address. Local HTTP is not supported."
             }
-            guard profile.externalOptIn else { return "Allow external text requests for \(profile.name) in Advanced." }
+            guard profile.externalOptIn else { return "To use \(profile.name) for text-only AI, allow external text requests in Keys & options." }
             let plan = EndpointPolicy.isPlanHost(ep.host) && (ep.port ?? 443) == 443
-            guard plan || profile.paidOptIn else { return "Allow paid text requests for \(profile.name) in Advanced." }
+            guard plan || profile.paidOptIn else { return "To use \(profile.name) for text-only AI, review paid requests in Keys & options." }
             guard s.secrets.get(account: ProviderStore.endpointBindingAccount(profile.id)) == profile.endpoint,
-                  !profile.needsKey else { return "Set or re-enter the key for \(profile.name) in Advanced." }
+                  !profile.needsKey else { return "To use \(profile.name) for text-only AI, add or re-enter its API key in Keys & options." }
         }
-        guard ProviderRunDraft.prepare(s.store) != nil else { return "Route configuration invalid (maximum six exact HTTPS destinations)." }
-        return "\(label) configured · confirmation required each text-only run; connection not tested."
+        guard ProviderRunDraft.prepare(s.store) != nil else { return "Review your main and backup models (up to six secure connections)." }
+        return "\(label) is configured. You still confirm each request; connection not tested."
     }
 
     /// Store / keychain / migration status. Never a key value. "missing" store
@@ -589,6 +589,15 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     /// Host Settings can collapse unused vertical space without guessing
     /// row counts; independent standalone panes retain their own scrolling.
     var onPreferredHeightChanged: ((CGFloat) -> Void)?
+    // The beginner host reveals template import only with the optional template.
+    // Standalone pane tests and callers keep the existing control available.
+    var showTemplateImport = true {
+        didSet {
+            guard oldValue != showTemplateImport else { return }
+            importButton?.isHidden = !showTemplateImport
+            if documentHeight != nil { performContentLayout() }
+        }
+    }
     var preferredContentHeight: CGFloat { documentHeight?.constant ?? 180 }
     private var scrollView: NSScrollView!
     private var documentView: ProvidersFlippedView!
@@ -612,9 +621,9 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     var costCap: Double = 0
 
     static let statusPlainWords =
-        "If the Primary fails with a temporary error, SoloDive tries the next row. Text-only asks before sending; Agent! control is separate."
-    static let emptyFallbackText = "None. SoloDive uses only the Primary."
-    static let apiKeyHint = "Set or re-enter the API key and external/paid opt-ins in Advanced."
+        "Backups are tried in order only after a temporary error. Text-only asks before sending; Agent! control is separate."
+    static let emptyFallbackText = "Optional — add a backup if you want another model to try."
+    static let apiKeyHint = "An API key connects your provider account. Add it privately in Keys & options."
 
     init(
         frame: NSRect,
@@ -678,15 +687,15 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         headlineField.textColor = .secondaryLabelColor
         documentView.addSubview(headlineField)
 
-        let primaryLabel = makeLabel("Primary", 12, .medium)
-        primaryLabel.setAccessibilityLabel("Primary")
+        let primaryLabel = makeLabel("Main AI", 12, .medium)
+        primaryLabel.setAccessibilityLabel("Main AI model")
         documentView.addSubview(primaryLabel)
         self.primaryLabel = primaryLabel
 
         primaryPopup = NSPopUpButton()
         primaryPopup.target = self
         primaryPopup.action = #selector(primaryChanged)
-        primaryPopup.setAccessibilityLabel("Primary")
+        primaryPopup.setAccessibilityLabel("Main AI model")
         primaryPopup.setAccessibilityIdentifier("primary-popup")
         documentView.addSubview(primaryPopup)
 
@@ -696,12 +705,12 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         addProviderButton.bezelColor = .controlAccentColor
         addProviderButton.setAccessibilityLabel("Add Provider")
         addProviderButton.setAccessibilityIdentifier("add-provider")
-        addProviderButton.toolTip = "Add a provider. API key is added in Advanced."
+        addProviderButton.toolTip = "Add an AI service such as Z.ai. Set its API key in Keys & options."
         documentView.addSubview(addProviderButton)
         addModelButton = makeQuietButton("+ Model", #selector(addModelClicked))
         addModelButton.setAccessibilityLabel("Add Model to Existing Provider")
         addModelButton.setAccessibilityIdentifier("add-model")
-        addModelButton.toolTip = "Add a model without changing the active chain."
+        addModelButton.toolTip = "Add another model to an existing provider without changing your main model or backups."
         documentView.addSubview(addModelButton)
 
         buildAddForm()
@@ -718,7 +727,8 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         chainField = NSTextField(wrappingLabelWithString: "—")
         chainField.font = .systemFont(ofSize: 11)
         chainField.textColor = .secondaryLabelColor
-        chainField.setAccessibilityLabel("If this one fails, try next")
+        chainField.setAccessibilityLabel("Backup model order (shown above)")
+        chainField.isHidden = true
         documentView.addSubview(chainField)
 
         routeField = NSTextField(wrappingLabelWithString: "route: —")
@@ -727,16 +737,16 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         routeField.setAccessibilityLabel("Active route status")
         documentView.addSubview(routeField)
 
-        openButton = NSButton(title: "Advanced…", target: self, action: #selector(openClicked))
+        openButton = NSButton(title: "Keys & options…", target: self, action: #selector(openClicked))
         openButton.controlSize = .small
         openButton.bezelStyle = .rounded
         openButton.font = .systemFont(ofSize: 11)
-        openButton.setAccessibilityLabel("Advanced")
+        openButton.setAccessibilityLabel("Open API keys and advanced provider options")
         openButton.setAccessibilityIdentifier("advanced")
-        openButton.toolTip = "Open the existing AI Providers window (custom HTTPS, keys, consent, budgets)."
+        openButton.toolTip = "Manage providers, private API keys, connection addresses, request permissions and budgets."
         documentView.addSubview(openButton)
 
-        importButton = NSButton(title: "Import connection template", target: self, action: #selector(importClicked))
+        importButton = NSButton(title: "Import template", target: self, action: #selector(importClicked))
         importButton.controlSize = .small
         importButton.bezelStyle = .rounded
         importButton.font = .systemFont(ofSize: 11)
@@ -772,7 +782,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         addModelField.setAccessibilityLabel("Model")
         addFormContainer.addSubview(addModelField)
 
-        let kindLabel = makeLabel("Kind", 11)
+        let kindLabel = makeLabel("Service", 11)
         addFormContainer.addSubview(kindLabel)
         kindLabelInForm = kindLabel
         addKindPopup = NSPopUpButton()
@@ -781,7 +791,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         }
         addKindPopup.target = self
         addKindPopup.action = #selector(kindChanged)
-        addKindPopup.setAccessibilityLabel("Kind")
+        addKindPopup.setAccessibilityLabel("AI service type")
         addFormContainer.addSubview(addKindPopup)
 
         addEndpointField = NSTextField()
@@ -809,16 +819,16 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
     }
 
     private func buildFallbackSection() {
-        fallbackHeaderLabel = makeLabel("If this one fails, try next", 12, .medium)
-        fallbackHeaderLabel.setAccessibilityLabel("If this one fails, try next")
+        fallbackHeaderLabel = makeLabel("Backup models", 12, .medium)
+        fallbackHeaderLabel.setAccessibilityLabel("Optional backup models in order")
         documentView.addSubview(fallbackHeaderLabel)
 
-        addFallbackButton = NSButton(title: "+ Fallback", target: self, action: #selector(addFallbackClicked))
+        addFallbackButton = NSButton(title: "+ Backup", target: self, action: #selector(addFallbackClicked))
         addFallbackButton.controlSize = .small
         addFallbackButton.bezelStyle = .rounded
         addFallbackButton.font = .systemFont(ofSize: 11)
         addFallbackButton.contentTintColor = .secondaryLabelColor
-        addFallbackButton.setAccessibilityLabel("Add Fallback")
+        addFallbackButton.setAccessibilityLabel("Add Backup model")
         addFallbackButton.setAccessibilityIdentifier("add-fallback")
         documentView.addSubview(addFallbackButton)
 
@@ -838,7 +848,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         fallbackProviderPopup = NSPopUpButton()
         fallbackProviderPopup.target = self
         fallbackProviderPopup.action = #selector(fallbackProviderChanged)
-        fallbackProviderPopup.setAccessibilityLabel("Fallback provider")
+        fallbackProviderPopup.setAccessibilityLabel("Backup provider")
         fallbackFormContainer.addSubview(fallbackProviderPopup)
 
         let mLabel = makeLabel("Model", 11)
@@ -846,11 +856,11 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         fallbackModelField = NSTextField()
         fallbackModelField.placeholderString = "model"
         fallbackModelField.font = .systemFont(ofSize: 12)
-        fallbackModelField.setAccessibilityLabel("Fallback model")
+        fallbackModelField.setAccessibilityLabel("Backup model")
         fallbackFormContainer.addSubview(fallbackModelField)
 
         fallbackConfirmButton = makeQuietButton("Add", #selector(fallbackConfirmClicked))
-        fallbackConfirmButton.setAccessibilityLabel("Add Fallback")
+        fallbackConfirmButton.setAccessibilityLabel("Add Backup model")
         fallbackConfirmButton.setAccessibilityIdentifier("add-fallback-confirm")
         fallbackFormContainer.addSubview(fallbackConfirmButton)
 
@@ -870,7 +880,9 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
 
     func refresh() {
         store.load()
-        headlineField.stringValue = ProvidersSummary.headline(store)
+        headlineField.stringValue = store.store.profiles.isEmpty
+            ? "A provider is the AI service you use. Add one to begin."
+            : "Choose your main model. Backups are optional."
         chainField.stringValue = ProvidersSummary.chainText(store)
         routeField.stringValue = transportKind == .unwired
             ? ProvidersSummary.textRouteHint(store)
@@ -893,7 +905,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
 
         let migrated = store.store.legacyMigrated
         importButton.isEnabled = !migrated
-        importButton.title = migrated ? "Template already imported" : "Import connection template"
+        importButton.title = migrated ? "Template imported" : "Import template"
 
         rebuildPrimaryPopup()
         rebuildFallbackRows()
@@ -915,12 +927,12 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         }
         let selected = primaryPairs.first { $0.providerID == store.store.mainProviderID && $0.model == store.store.mainModel }
         guard !primaryPairs.isEmpty else {
-            primaryPopup.addItem(withTitle: "None yet")
+            primaryPopup.addItem(withTitle: "Add a provider first")
             primaryPopup.isEnabled = false
             return
         }
         primaryPopup.isEnabled = true
-        if selected == nil { primaryPopup.addItem(withTitle: "Choose Primary…") }
+        if selected == nil { primaryPopup.addItem(withTitle: "Choose Main AI…") }
         for pair in primaryPairs {
             guard let p = store.profile(pair.providerID) else { continue }
             let label = "\(ProvidersPaneModel.providerLabel(p, store: store.store)) / \(pair.model)"
@@ -1273,7 +1285,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         let wasSame = isFallbackFormVisible && addingModelOnly == !asFallback
         addingModelOnly = !asFallback
         isFallbackFormVisible = !wasSame
-        fallbackConfirmButton.title = asFallback ? "Add Fallback" : "Save Model"
+        fallbackConfirmButton.title = asFallback ? "Add Backup" : "Save Model"
         fallbackConfirmButton.setAccessibilityLabel(fallbackConfirmButton.title)
         if isFallbackFormVisible {
             isAddFormVisible = false
@@ -1353,9 +1365,8 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         // Available content width, not outer scroll frame including the scrollbar.
         let w = max(120, scrollView.contentSize.width > 0 ? scrollView.contentSize.width : bounds.width)
         var y: CGFloat = 8
-        headlineField.frame = NSRect(x: 0, y: y, width: w, height: 16)
+        layoutWrapped(headlineField, y: &y, width: w, gap: 6)
         headlineField.toolTip = headlineField.stringValue
-        y += 21
         if w >= 410 {
             primaryLabel.frame = NSRect(x: 0, y: y + 5, width: 52, height: 16)
             primaryPopup.frame = NSRect(x: 56, y: y, width: w - 56 - 166, height: 26)
@@ -1373,7 +1384,7 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         }
         if isAddFormVisible { layoutAddForm(&y, w) }
         fallbackHeaderLabel.frame = NSRect(x: 0, y: y + 2, width: max(24, w - 108), height: 16)
-        fallbackHeaderLabel.toolTip = "If this one fails, try next"
+        fallbackHeaderLabel.toolTip = "Optional models in the order SoloDive can try after a temporary error."
         addFallbackButton.frame = NSRect(x: w - 104, y: y, width: 104, height: 22)
         y += 28
         if fallbackRows.isEmpty {
@@ -1390,16 +1401,21 @@ final class ProvidersPaneView: NSView, NSDraggingSource {
         }
         if isFallbackFormVisible { layoutFallbackForm(&y, w) }
         layoutWrapped(statusField, y: &y, width: w)
-        layoutWrapped(chainField, y: &y, width: w)
+        // Ordered rows already show the exact chain; repeating technical
+        // pair strings adds visual noise. The advanced provider view retains
+        // the detailed chain and readiness diagnostics.
         layoutWrapped(routeField, y: &y, width: w)
-        let advW: CGFloat = 92
+        let advW: CGFloat = 130
         openButton.frame = NSRect(x: 0, y: y, width: min(w, advW), height: 24)
-        if w >= 260 {
-            importButton.frame = NSRect(x: advW + 8, y: y, width: min(230, w - advW - 8), height: 24)
+        if !showTemplateImport {
+            importButton.isHidden = true
+            y += 30
+        } else if w >= 285 {
+            importButton.frame = NSRect(x: advW + 8, y: y, width: min(180, w - advW - 8), height: 24)
             y += 30
         } else {
             y += 28
-            importButton.frame = NSRect(x: 0, y: y, width: min(w, 230), height: 24)
+            importButton.frame = NSRect(x: 0, y: y, width: min(w, 180), height: 24)
             y += 30
         }
         let previousHeight = documentHeight.constant

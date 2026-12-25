@@ -247,7 +247,7 @@ func runSetLaneTests() -> Int32 {
             onOpenProviders: { opened += 1 }
         )
         check("pane-init-no-open", opened == 0)
-        check("pane-headline-empty", pane.headlineField.stringValue == "No providers yet", pane.headlineField.stringValue)
+        check("pane-headline-empty", pane.headlineField.stringValue.contains("provider is the AI service"), pane.headlineField.stringValue)
         check("pane-import-enabled", pane.importButton.isEnabled)
 
         let snap = LegacyPresetSnapshot(
@@ -259,8 +259,8 @@ func runSetLaneTests() -> Int32 {
         )
         let notes = pane.importLegacy(snap)
         check("pane-import-returned", !notes.isEmpty)
-        check("pane-headline-after", pane.headlineField.stringValue.contains("1 providers"), pane.headlineField.stringValue)
-        check("pane-import-disabled-after", !pane.importButton.isEnabled && pane.importButton.title.contains("already"), pane.importButton.title)
+        check("pane-headline-after", pane.headlineField.stringValue.contains("Choose your main model"), pane.headlineField.stringValue)
+        check("pane-import-disabled-after", !pane.importButton.isEnabled && pane.importButton.title.contains("imported"), pane.importButton.title)
         check("pane-no-secret-in-headline", !pane.headlineField.stringValue.lowercased().contains("key") || pane.headlineField.stringValue.contains("providers"), pane.headlineField.stringValue)
         // Status may mention Keychain as a location, never a key value.
         check("pane-no-sk", !pane.statusField.stringValue.contains("sk-"))
@@ -393,21 +393,44 @@ func runSetLaneTests() -> Int32 {
         }
         wc.qaSettingsLayout()
         let collapsedHeight = wc.qaSettingsBody.frame.height
-        check("settings-template-hidden", wc.qaSettingsLegacyViews.allSatisfy(\.isHidden))
+        check("settings-template-hidden", wc.qaSettingsLegacyViews.allSatisfy(\.isHidden) && wc.providersPane?.importButton.isHidden == true)
         geometry("default")
         render("default-light",dark:false); render("default-dark",dark:true)
         wc.qaToggleLegacy()
-        check("settings-template-expanded", wc.qaSettingsLegacyViews.allSatisfy{!$0.isHidden})
+        check("settings-template-expanded", wc.qaSettingsLegacyViews.allSatisfy{!$0.isHidden} && wc.providersPane?.importButton.isHidden == false)
         check("settings-expanded-adds-only-visible-height", wc.qaSettingsBody.frame.height-collapsedHeight > 150 && wc.qaSettingsBody.frame.height-collapsedHeight < 300)
         geometry("expanded")
         render("expanded-light",dark:false)
         wc.qaToggleLegacy()
-        check("settings-collapse-reclaims-space",wc.qaSettingsBody.frame.height==collapsedHeight)
+        check("settings-collapse-reclaims-space",wc.qaSettingsBody.frame.height==collapsedHeight && wc.providersPane?.importButton.isHidden == true)
         wc.window?.setContentSize(NSSize(width:380,height:420))
         wc.qaSettingsLayout()
         geometry("narrow")
         render("narrow-dark",dark:true)
         wc.window?.setContentSize(NSSize(width:520,height:630))
+        wc.qaSettingsLayout()
+        // Populated beginner preview: only synthetic providers, no real keys,
+        // no service requests. Actual window/controls, including fallback rows.
+        store.upsert(setProfile(id:"sample-a", name:"Example AI", endpoint:"https://example-a.invalid/v1", models:["sample-main","sample-light"]))
+        store.upsert(setProfile(id:"sample-b", name:"Another AI", endpoint:"https://example-b.invalid/v1", models:["sample-backup"]))
+        store.setMain(providerID:"sample-a",model:"sample-main")
+        store.setFallbacks([RoutePair(providerID:"sample-a",model:"sample-light"), RoutePair(providerID:"sample-b",model:"sample-backup")])
+        wc.providersPane?.refresh()
+        wc.qaSettingsLayout()
+        geometry("populated")
+        check("settings-populated-main-label",wc.providersPane?.primaryPopup.selectedItem?.title.contains("sample-main")==true)
+        check("settings-populated-backups",store.store.fallbacks.count==2)
+        check("settings-populated-honest-next-step",wc.providersPane?.routeField.stringValue.contains("external text requests")==true)
+        check("settings-no-technical-chain-row",wc.providersPane?.chainField.isHidden==true)
+        render("populated-light",dark:false); render("populated-dark",dark:true)
+        wc.window?.setContentSize(NSSize(width:380,height:520)); wc.qaSettingsLayout()
+        geometry("populated-narrow")
+        render("populated-narrow-dark",dark:true)
+        wc.window?.setContentSize(NSSize(width:520,height:630)); wc.qaSettingsLayout()
+
+        store.remove(id:"sample-a")
+        store.remove(id:"sample-b")
+        wc.providersPane?.refresh()
         wc.qaSettingsLayout()
 
         // Open callback is the injected one; builtin WC stays nil (no duplicate).

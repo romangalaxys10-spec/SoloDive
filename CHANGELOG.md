@@ -2,9 +2,10 @@
 
 The companion tracks changes separately from its external Agent! dependency.
 
-## Unreleased — next development preview
+## 0.3.0-preview.2 — 2026-12-25
 
 ### Fixed after live preview feedback
+- Settings: clarify main AI, optional ordered backups, add buttons and keys/options; clarify that external requests are optional and each request still requires review.
 - Settings: eliminate the blank space reserved for hidden template fields, keep management actions inside the window rather than overlapping its title, and make the actual window responsive and scrollable.
 - Bubble setup: make the visible Fix Setup action clickable even in the compact nonactivating panel; keep permissions optional where appropriate and let users open the ordinary macOS Accessibility pane explicitly.
 - Isolate default provider-store construction and credentials in source-level test/fixture builds.
